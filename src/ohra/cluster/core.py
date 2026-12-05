@@ -18,6 +18,7 @@ from ..coordinated_shutdown import ClusterDowningReason, ClusterLeavingReason, C
 from ..eventstream import DeadLetterSuppression
 from ..ref import ActorRef, FunctionRef
 from ..remote import Address, UniqueAddress
+from ..remote.control import HeartbeatMessage
 from ..remote.serialization import remotable
 from ..signals import ChildFailed, PostStop, Signal, Terminated
 from .failure_detector import (
@@ -379,7 +380,7 @@ class ExitingConfirmed(DeadLetterSuppression):
 
 @remotable
 @dataclass(frozen=True)
-class HeartbeatRsp(DeadLetterSuppression):
+class HeartbeatRsp(DeadLetterSuppression, HeartbeatMessage):
     from_: UniqueAddress
     seq: int
     created_ns: int
@@ -387,7 +388,7 @@ class HeartbeatRsp(DeadLetterSuppression):
 
 @remotable
 @dataclass(frozen=True)
-class Heartbeat(DeadLetterSuppression):
+class Heartbeat(DeadLetterSuppression, HeartbeatMessage):
     """Sent to a peer's ``/system/cluster/heartbeat``, which answers ``reply_to`` with a
     HeartbeatRsp."""
 

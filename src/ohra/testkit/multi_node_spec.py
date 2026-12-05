@@ -49,7 +49,7 @@ def free_port() -> int:
 async def crash(system: ActorSystem[Any]) -> None:
     """Close the system's remoting at once and stop it without the coordinated shutdown."""
     assert system.remoting is not None
-    await system.remoting.close()
+    await system.remoting.close(flush=False)
     system._final_terminate()  # pyright: ignore[reportPrivateUsage]  # a crash does not run the coordinated shutdown
     await system.when_terminated()
 

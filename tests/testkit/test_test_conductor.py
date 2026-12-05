@@ -358,8 +358,12 @@ async def test_disconnect_and_abort_close_links_and_the_next_send_delivers(
         await spec.enter_barrier(f"{op}-closed")
 
         if spec.is_node(follower):
-            associations = spec.system.remoting._associations  # pyright: ignore[reportPrivateUsage]
-            assert ("127.0.0.1", leader_port) not in associations
+            remoting = spec.system.remoting
+            assert not any(
+                a.connected
+                for k, a in remoting._associations.items()  # pyright: ignore[reportPrivateUsage]
+                if k.port == leader_port
+            )
             target.tell(Echo(i, probe.ref))
         await probe.expect_message(i)
         await spec.enter_barrier(f"{op}-done")

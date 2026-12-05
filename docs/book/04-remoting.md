@@ -66,7 +66,7 @@ Remoting only connects processes. Knowing which processes are there, and noticin
 > - `ActorSystem(..., address=(host, port))` replaces `pekko.remote.artery.canonical.hostname` and `port`, and `system.resolve(path)` is `ActorRefResolver.resolveActorRef`.
 > - `@remotable` on a frozen dataclass replaces serializer bindings: the encoding is JSON, and the manifest is the class name.
 > - The transport is Artery narrowed to TCP with JSON frames, so ohra nodes talk only to ohra nodes. A message that cannot be serialized raises at `tell`, where Pekko logs and drops it.
-> - There is no quarantine and no remote `watch` at this layer. [Appendix B](appendix-deviations.md) has the details.
+> - Every connection opens with Artery's handshake, and a node judged dead is quarantined, as in Artery. There is no remote `watch` at this layer. [Appendix B](appendix-deviations.md) has the details.
 
 ## How it works
 
@@ -74,11 +74,11 @@ Give a system `address=(host, port)` and its actor paths become `ohra://name@hos
 
 - **Identity.** A node is a `UniqueAddress`: host, port and a random uid minted per incarnation. A restarted node on the same port has a new uid, which is how the cluster tells a new process from the old one.
 - **Messages.** A type crosses the wire once it carries `@remotable`, on a frozen dataclass. It is encoded as JSON with a `$type` manifest. A ref inside a message is encoded as its path and its actor's uid, `path#uid`, and resolved on arrival. A `dict` whose keys are not all strings, or that has a key reserved below, is encoded as `$map`, a list of key and value pairs. A tuple or frozenset where the annotation says so, such as `tuple[int, ...]`, is a plain JSON list. Where nothing says so, such as a field typed `Any` or a type parameter, it is tagged `$tuple` or `$frozenset`, so it arrives as a tuple or frozenset and still hashes. The keys `$ref`, `$type`, `$entity`, `$region`, `$map`, `$tuple` and `$frozenset` are reserved for these. A field declared `= transient()`, from `ohra.remote.serialization`, stays on the sending node: it is not encoded, and it arrives as its default. A message adapter travels as its own path under its actor, `<actor>/$$<n>-adapter`. Any other function ref, such as an `ask` reply address, is registered under `/temp/` so the other side can answer it.
-- **Connections.** The first send to a peer opens one outbound TCP connection, the association, and queues up to 1000 frames until it is up. Each frame is a length-prefixed JSON object, gzipped when it is over 32 KiB. The receiving side resolves the `to` path and tells the local actor. A path nobody owns becomes a dead letter on the receiver.
-- **Failure.** `tell` never blocks and never raises for network reasons. A connection that fails turns its queued messages into dead letters, and the next send opens a fresh one. A message that cannot be serialized raises at the sender, before anything touches the network.
+- **Connections.** The first send to a peer opens one outbound TCP connection. Its first frame is a handshake request, and up to 1000 frames wait until the peer answers with its uid. The association to a peer outlives its connections: it keeps the peer's uid and its incarnation, the count of uids it has seen there. Each frame is a length-prefixed JSON object, gzipped when it is over 32 KiB. The receiving side resolves the `to` path and tells the local actor. A path nobody owns becomes a dead letter on the receiver.
+- **Failure.** `tell` never blocks and never raises for network reasons. A connection that cannot be opened, or a handshake that goes unanswered, is retried every `handshake_retry_interval` for up to `handshake_timeout` (20 s); after that the waiting messages are dead letters, and the next send starts again. A message that cannot be serialized raises at the sender, before anything touches the network.
 - **A peer that stops reading.** A frozen process or a half-open connection leaves what is sent to it in the sender's buffer. Once more than 16 MiB are unsent, a `tell` to that peer is a dead letter, and `offer` waits for room instead. Closing a connection, on `terminate()` too, waits at most a second for the unsent bytes, Pekko's `shutdown-flush-timeout`, and then drops the connection, so a frozen peer cannot hold up shutdown.
 
-Remoting alone has no membership, no remote death watch and no quarantine. Those belong to the cluster, which builds them out of heartbeats over these same connections.
+Remoting alone has no membership and no remote death watch. Those belong to the cluster, which builds them out of heartbeats over these same connections.
 
 ### Using it
 
@@ -107,7 +107,27 @@ async def client() -> None:
         print(await ask(greeter, lambda r: Greet("pekko", r), timeout=3))
 ```
 
-A `tell` to a node that is down never blocks or raises; once the connection attempt fails the message is a dead letter, as in Pekko. Sending an unregistered type, or a message over 16 MiB, raises `SerializationError` at `tell`. A message for a path nobody owns, or one that fails to decode, is a dead letter on the receiving node and the connection stays up. A ref travels with its actor's uid, as `path#uid`, so a message sent to an actor that has since stopped is a dead letter even if a new actor now lives at the same path; a ref from `system.resolve` on a plain path reaches whichever actor lives there. Replies travel on the replying node's own connection back, so the asking side must be listening too (`async with` does that) and `address=` must be a host its peers can reach: it is both the bind and the advertised address, and `127.0.0.1` and `localhost` are different authorities. Message adapters are kept for the actor's lifetime, so create them in `setup` rather than per message. Remoting alone has no membership and no remote `watch`, and a peer that restarts is served rather than quarantined; membership is the [next chapter](05-cluster.md). Without TLS the listener accepts any peer, so run it on a private network or turn on TLS, below.
+A `tell` to a node that is down never blocks or raises; once the handshake times out the message is a dead letter, as in Pekko. Sending an unregistered type, or a message over 16 MiB, raises `SerializationError` at `tell`. A message for a path nobody owns, or one that fails to decode, is a dead letter on the receiving node and the connection stays up. A ref travels with its actor's uid, as `path#uid`, so a message sent to an actor that has since stopped is a dead letter even if a new actor now lives at the same path; a ref from `system.resolve` on a plain path reaches whichever actor lives there. Replies travel on the replying node's own connection back, so the asking side must be listening too (`async with` does that) and `address=` must be a host its peers can reach: it is both the bind and the advertised address, and `127.0.0.1` and `localhost` are different authorities. Message adapters are kept for the actor's lifetime, so create them in `setup` rather than per message. Remoting alone has no membership and no remote `watch`; membership is the [next chapter](05-cluster.md). Without TLS the listener accepts any peer, so run it on a private network or turn on TLS, below.
+
+### Quarantine
+
+Each connection opens with Artery's handshake. The sender's first frame is `HandshakeReq(from, to)`, and frames to the peer wait until it answers `HandshakeRsp` with its `UniqueAddress`. The answer travels on the peer's own connection back. A request whose `to` is not the receiver's address, a wrong system name included, is dropped with Pekko's warning, and the sender's messages become dead letters at `handshake_timeout`. While a sender keeps sending, it repeats the request every `inject_handshake_interval`, so a peer that restarted on the same port answers with its new uid and the association starts a new incarnation. The intervals are `RemoteSettings`, given as `ActorSystem(..., remote=RemoteSettings(...))`, in seconds with Pekko's defaults.
+
+Quarantine is how a node stops hearing from another node's incarnation for good. `system.remoting.quarantine(address, uid, reason)` quarantines the association's current uid; a stale or unknown uid is ignored. From then on a `tell` through a ref that carries that uid is a dead letter, and every frame from that uid is dropped. The quarantining node publishes `QuarantinedEvent` on its event stream and tells the other node, which publishes `ThisActorSystemQuarantinedEvent`. The split-brain resolver downs a node that a member quarantined, Pekko's `DownSelfQuarantinedByRemote`. A ref from `system.resolve` on a plain path still goes through, as Pekko's actor selection does, so a node can reach the process that replaced a quarantined one. Its connection closes after `stop_quarantined_after_idle`, and the association is forgotten once unused for `remove_quarantined_association_after`.
+
+A node that terminates tells its peers first and waits up to `shutdown_flush_timeout` for their acks, Pekko's flush on shutdown, so what it sent before is through. Each peer then quarantines it as harmless and publishes `GracefulShutdownQuarantinedEvent` instead; a harmless quarantine tells nobody.
+
+```python
+from ohra import EventStream, QuarantinedEvent
+from ohra.ref import FunctionRef
+
+
+async def watch_quarantines() -> None:
+    async with ActorSystem(Behaviors.ignore, "watcher", address=("127.0.0.1", 2554)) as system:
+        system.event_stream.tell(
+            EventStream.Subscribe(QuarantinedEvent, FunctionRef("log", print))
+        )
+```
 
 ### TLS
 

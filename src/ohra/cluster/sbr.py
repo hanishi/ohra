@@ -14,8 +14,10 @@ from typing import Any
 
 from ..behavior import Behavior, Behaviors
 from ..context import ActorContext
+from ..eventstream import EventStream
 from ..ref import ActorRef
-from ..remote import Address, UniqueAddress
+from ..remote import Address, ThisActorSystemQuarantinedEvent, UniqueAddress
+from ..signals import PostStop, Signal
 from .core import (
     ClusterDomainEvent,
     Down,
@@ -143,7 +145,18 @@ class DownAllDecision: ...
 class DownIndirectlyConnected: ...
 
 
-type Decision = DownUnreachable | DownReachable | DownAllDecision | DownIndirectlyConnected
+@dataclass(frozen=True)
+class DownSelfQuarantinedByRemote:
+    """Another member quarantined this node: it downs itself, as a STONITH signal."""
+
+
+type Decision = (
+    DownUnreachable
+    | DownReachable
+    | DownAllDecision
+    | DownIndirectlyConnected
+    | DownSelfQuarantinedByRemote
+)
 
 
 class _DoubleDecisionError(Exception):
@@ -507,6 +520,8 @@ class _DowningStrategy:
                     self.indirectly_connected
                     | self._additional_nodes_to_down_when_indirectly_connected(downable)
                 )
+            case DownSelfQuarantinedByRemote():
+                return downable & {self.self_unique_address}
 
     def _additional_nodes_to_down_when_indirectly_connected(
         self, downable: frozenset[UniqueAddress]
@@ -825,6 +840,14 @@ class _Resolver:
         self.log.info("SBR is downing [%s]", node)
         self._down(node.address)
 
+    def this_actor_system_was_quarantined(self, remote: UniqueAddress) -> None:
+        if any(m.unique_address == remote for m in self.strategy.all_members):
+            self.act_on_decision(DownSelfQuarantinedByRemote())
+        else:
+            self.log.debug(
+                "Remote [%s] quarantined this system but is not part of cluster, ignoring", remote
+            )
+
 
 def split_brain_resolver(
     settings: SplitBrainResolverSettings, self_unique_address: UniqueAddress, core: ActorRef[Any]
@@ -843,19 +866,28 @@ def split_brain_resolver(
             ctx.log,
         )
         core.tell(Subscribe(ctx.self, ClusterDomainEvent))
+        # Pekko notes this is Artery only: ohra's transport is Artery's
+        stream = ctx.system.event_stream
+        stream.tell(EventStream.Subscribe(ThisActorSystemQuarantinedEvent, ctx.self))
         ctx.timers.start_timer_with_fixed_delay("tick", _Tick(), settings.tick_interval)
 
-        @Behaviors.receive_message
-        def on_message(msg: Any) -> Behavior[Any]:
+        def on_message(_ctx: ActorContext[Any], msg: Any) -> Behavior[Any]:
             match msg:
                 case _Tick():
                     resolver.tick()
+                case ThisActorSystemQuarantinedEvent(remote_address=remote):
+                    resolver.this_actor_system_was_quarantined(remote)
                 case ClusterDomainEvent():
                     resolver.handle(msg)
                 case _:
                     pass
             return Behaviors.stopped() if resolver.stopped else Behaviors.same
 
-        return on_message
+        def on_signal(_ctx: ActorContext[Any], signal: Signal) -> Behavior[Any]:
+            if signal is PostStop:
+                stream.tell(EventStream.Unsubscribe(ctx.self))
+            return Behaviors.same
+
+        return Behaviors.receive(on_message).receive_signal(on_signal)
 
     return setup

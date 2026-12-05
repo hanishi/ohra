@@ -278,6 +278,34 @@ async def test_deregister_then_register_lists_the_ref_again():
         await node.listed(KEY, {a})
 
 
+async def test_an_old_incarnation_merged_back_after_a_new_one_registered_is_removed_again():
+    # Pekko's tombstones are per ActorRef, path and uid: registering the new actor at the stopped
+    # one's path clears the new one's tombstones only, so the old incarnation's entry, merged back
+    # from a concurrent update, is still re-removed
+    async with manual_node() as node:
+        old = node.spawn(service, "a")
+        node.receptionist.tell(Register(KEY, old))
+        await node.listed(KEY, {old})
+        old.tell(Stop())
+        await node.listed(KEY, set())
+        new = node.spawn(service, "a")
+        assert new.path == old.path and new != old
+        node.receptionist.tell(Register(KEY, new))
+        await node.listed(KEY, {new})
+        uid = node.cluster.self_unique_address.uid
+        stale = Entry(
+            EmptyLocalActorRef(node.system, old.path, old.uid), uid, int(time.time() * 1000)
+        )
+        node.update(KEY, lambda r: r.add_binding(KEY, stale, node.self_node))
+        await node.until(lambda: _has(node, stale)())
+
+        async def stale_gone() -> bool:
+            return stale not in (await node.ddata(KEY)).entries_for(KEY)
+
+        await node.until(stale_gone)
+        assert (await node.find()).service_instances == frozenset({new})
+
+
 async def test_find_before_joining_lists_local_refs():
     port = free_port()
     system = ActorSystem(
@@ -322,7 +350,7 @@ async def test_a_tombstoned_ref_merged_back_is_removed_again():
 
 async def test_a_tombstoned_ref_merged_back_as_a_dead_letter_ref_is_removed_again():
     # a peer's copy of the entry decodes here as EmptyLocalActorRef, which is not the LocalRef
-    # the tombstone was made for: tombstones match by path
+    # the tombstone was made for: tombstones match by the wire form, path and uid
     async with manual_node() as node:
         a = node.spawn(service, "a")
         node.receptionist.tell(Register(KEY, a))
@@ -336,7 +364,7 @@ async def test_a_tombstoned_ref_merged_back_as_a_dead_letter_ref_is_removed_agai
         await node.sync()
         await node.sync()
         uid = node.cluster.self_unique_address.uid
-        entry = Entry(EmptyLocalActorRef(node.system, a.path), uid, int(time.time() * 1000))
+        entry = Entry(EmptyLocalActorRef(node.system, a.path, a.uid), uid, int(time.time() * 1000))
         node.update(KEY, lambda r: r.add_binding(KEY, entry, node.self_node))
         await node.until(lambda: _has(node, entry)())
         await node.until(gone)
@@ -344,7 +372,7 @@ async def test_a_tombstoned_ref_merged_back_as_a_dead_letter_ref_is_removed_agai
 
 
 def adapter_owner(to: ActorRef[Any]) -> Behavior[Any]:
-    """Hands two message adapters of itself to ``to``; they share one path."""
+    """Hands two message adapters of itself to ``to``: two refs, each a child path of its own."""
 
     @Behaviors.setup
     def setup(ctx: ActorContext[Any]) -> Behavior[Any]:
@@ -359,7 +387,7 @@ async def test_deregistering_one_message_adapter_keeps_the_actors_other_adapter_
         probe: TestProbe[Any] = node.probe()
         node.spawn(adapter_owner(probe.ref), "owner")
         ad1, ad2 = await probe.receive_message()
-        assert ad1.path == ad2.path
+        assert ad1.path != ad2.path
         node.receptionist.tell(Register(KEY, ad1))
         node.receptionist.tell(Register(KEY, ad2))
         await node.listed(KEY, {ad1, ad2})

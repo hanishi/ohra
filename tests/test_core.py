@@ -8,6 +8,8 @@ from dataclasses import dataclass
 
 import pytest
 
+from ohra.patterns import start_ask
+from ohra.testkit import ActorTestKit, ManualTime, TestProbe
 from ohra import (
     ActorContext,
     ActorRef,
@@ -138,6 +140,80 @@ async def test_ask_timeout_and_late_reply_is_dropped():
         with pytest.raises(AskTimeoutError):
             await ask(system, GetTotal, timeout=0.02)
         held[0].tell(42)  # late reply: must not raise or leave anything pending
+
+
+# --- ask refs are watchable, as Pekko's PromiseActorRef: Terminated when the ask ends -----------
+
+
+@dataclass(frozen=True)
+class AskMe:
+    reply_to: ActorRef[int]
+
+
+@dataclass(frozen=True)
+class WatchHeld:
+    pass
+
+
+def holder(out: ActorRef[str], reply: bool) -> Behavior[AskMe | WatchHeld | str]:
+    """Watches each ask's reply_to as it arrives (or, after WatchHeld, the one it holds), replies
+    if told to, and forwards its termination messages to ``out``."""
+
+    @Behaviors.setup
+    def setup(ctx: ActorContext[AskMe | WatchHeld | str]) -> Behavior[AskMe | WatchHeld | str]:
+        held: list[ActorRef[int]] = []
+
+        @Behaviors.receive_message
+        def receive(msg: AskMe | WatchHeld | str) -> Behavior[AskMe | WatchHeld | str]:
+            match msg:
+                case AskMe(reply_to):
+                    held.append(reply_to)
+                    if reply:
+                        reply_to.tell(1)
+                    else:
+                        ctx.watch_with(reply_to, "ask ref terminated")
+                case WatchHeld():
+                    ctx.watch_with(held[0], "ask ref terminated")
+                    out.tell("watching")
+                case str():
+                    out.tell(msg)
+            return Behaviors.same
+
+        return receive
+
+    return setup
+
+
+async def test_watch_of_ask_ref_terminates_when_the_ask_completes():
+    async with ActorTestKit() as kit:
+        out: TestProbe[str] = kit.create_test_probe()
+        target = kit.spawn(holder(out.ref, reply=False))
+        fut = start_ask(target, AskMe, 5.0, scheduler=kit.scheduler)
+        await out.expect_no_message(0.02)  # the ask is pending: no Terminated yet
+        fut.set_result(7)  # as a reply would
+        await out.expect_message("ask ref terminated")
+
+
+async def test_watch_of_ask_ref_terminates_when_the_ask_times_out():
+    async with ActorTestKit(manual_time=True) as kit:
+        manual = ManualTime(kit.system)
+        out: TestProbe[str] = kit.create_test_probe()
+        target = kit.spawn(holder(out.ref, reply=False))
+        fut = start_ask(target, AskMe, 1.0, scheduler=kit.scheduler)
+        await manual.time_passes(1.0)
+        with pytest.raises(AskTimeoutError):
+            await fut
+        await out.expect_message("ask ref terminated", max=0.5)
+
+
+async def test_watch_of_completed_ask_ref_terminates_at_once():
+    async with ActorTestKit() as kit:
+        out: TestProbe[str] = kit.create_test_probe()
+        target = kit.spawn(holder(out.ref, reply=True))
+        assert await ask(target, AskMe, timeout=1.0) == 1
+        target.tell(WatchHeld())
+        await out.expect_message("watching")
+        await out.expect_message("ask ref terminated")
 
 
 # --- pipe_to_self, ctx.ask, message adapters ----------------------------------------

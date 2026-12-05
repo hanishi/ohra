@@ -36,7 +36,7 @@ from .behavior import (
 )
 from .context import ActorContext
 from .mailbox import MailboxOverflowError, MailboxSelector
-from .ref import ActorRef, FunctionRef, LocalRef
+from .ref import ActorRef, FunctionRef, LocalRef, PromiseRef, new_uid
 from .result import Failure, Success, Try
 from .routers import PoolRouter
 from .scheduler import Cancellable
@@ -59,17 +59,26 @@ _STOP = _StopMsg()
 
 @dataclass(frozen=True, slots=True)
 class _Watch:
+    """Pekko's ``Watch(watchee, watcher)``: ``watchee`` is this actor's own ref or one of its
+    function refs."""
+
     watcher: ActorCell[Any]
+    watchee: ActorRef[Any]
 
 
 @dataclass(frozen=True, slots=True)
 class _Unwatch:
     watcher: ActorCell[Any]
+    watchee: ActorRef[Any]
 
 
 @dataclass(frozen=True, slots=True)
 class _DeathNotify:
-    cell: ActorCell[Any]
+    """Pekko's ``DeathWatchNotification``: ``ref`` stopped. ``cell`` is the actor that stopped when
+    ``ref`` is its own ref (a parent's bookkeeping and ``ChildFailed`` need it), else None."""
+
+    ref: ActorRef[Any]
+    cell: ActorCell[Any] | None
     failure: BaseException | None
 
 
@@ -251,6 +260,8 @@ class ActorCell[T]:
         self.parent = parent
         self.name = name
         self.path = path
+        self.uid = new_uid()
+        """Pekko's ``path.uid``: tells this actor from a later one at the same path."""
         self.mailbox = mailbox
         self.ref: LocalRef[T] = LocalRef(self)
         self.ctx: ActorContext[T] = ActorContext(self)
@@ -258,10 +269,13 @@ class ActorCell[T]:
         loop = asyncio.get_running_loop()
         self.done: asyncio.Future[None] = loop.create_future()
         self.children: dict[str, ActorCell[Any]] = {}
-        # message_adapter refs live as long as the actor, as in Pekko
-        self.adapters: list[ActorRef[Any]] = []
-        self.watching: dict[ActorCell[Any], tuple[T] | None] = {}
-        self.watched_by: set[ActorCell[Any]] = set()
+        # Pekko's functionRefs: message adapters, children of this actor that live as long as it
+        self.function_refs: dict[str, FunctionRef[Any]] = {}
+        self._function_ref_names = itertools.count()
+        # Pekko's DeathWatch: what this actor watches, by ref, with its termination message
+        self.watching: dict[ActorRef[Any], tuple[T] | None] = {}
+        # who watches this actor's own ref and each of its function refs
+        self.watched_by: dict[ActorRef[Any], set[ActorCell[Any]]] = {}
         self.failure: BaseException | None = None
         self.stopping = False
         self.terminated = False
@@ -348,7 +362,7 @@ class ActorCell[T]:
     def send_sys(self, msg: object) -> None:
         if self.terminated:
             if isinstance(msg, _Watch):  # watching a dead actor: notify right away
-                msg.watcher.send_sys(_DeathNotify(self, self.failure))
+                msg.watcher.send_sys(self._death_notify(msg.watchee))
             return
         if self._sys is None:
             self._sys = deque()
@@ -378,7 +392,7 @@ class ActorCell[T]:
             raise RuntimeError(f"{self.path} is stopping; cannot spawn children")
         if name is None:
             name = f"${next(self._anon)}"
-        elif not name or "/" in name or name.startswith("$"):
+        elif not name or "/" in name or "#" in name or name.startswith("$"):
             raise ValueError(f"invalid actor name {name!r}")
         if name in self.children:
             raise ValueError(f"{self.path} already has a child named {name!r}")
@@ -387,6 +401,17 @@ class ActorCell[T]:
         )
         self.children[name] = child
         return child
+
+    def add_function_ref(self, fn: Callable[[Any], None], name: str = "") -> FunctionRef[Any]:
+        """Pekko's ``Children.addFunctionRef``: a ref at ``<path>/$$<n>`` (``$$<n>-<name>``) with
+        a uid of its own, resolvable by path, that lives as long as this actor."""
+        n = next(self._function_ref_names)
+        child_name = f"$${n}-{name}" if name else f"$${n}"
+        ref: FunctionRef[Any] = FunctionRef(
+            f"{self.path}/{child_name}", fn, owner=self, uid=new_uid()
+        )
+        self.function_refs[child_name] = ref
+        return ref
 
     def stop_child(self, ref: ActorRef[Any], after_pending: bool = False) -> None:
         cell = _cell_of(ref)
@@ -405,24 +430,57 @@ class ActorCell[T]:
             cell.send_sys(_STOP)
 
     def watch(self, ref: ActorRef[Any], custom: tuple[T] | None) -> None:
-        other = _cell_of(ref)
-        if other is self:
+        """Pekko's ``DeathWatch.watch``/``watchWith``, per ref: an actor, one of its function
+        refs, or a ref to no actor (``EmptyLocalActorRef``), which answers at once."""
+        from .remote.remoting import EmptyLocalActorRef  # remoting imports this module
+
+        if ref == self.ref:
             return
-        if other in self.watching:  # Pekko's DeathWatch.checkWatchingSame
-            if self.watching[other] != custom:
+        if ref in self.watching:  # Pekko's DeathWatch.checkWatchingSame
+            if self.watching[ref] != custom:
                 raise RuntimeError(
-                    f"watch of {other.path} by {self.path}: termination message was not "
-                    f"overwritten from {self.watching[other]!r} to {custom!r}; unwatch first to "
+                    f"watch of {ref.path} by {self.path}: termination message was not "
+                    f"overwritten from {self.watching[ref]!r} to {custom!r}; unwatch first to "
                     "use another"
                 )
             return
-        self.watching[other] = custom
-        other.send_sys(_Watch(self))
+        if isinstance(ref, EmptyLocalActorRef):  # Pekko's EmptyLocalActorRef answers Watch
+            self.watching[ref] = custom
+            self.send_sys(_DeathNotify(ref, None, None))
+            return
+        if isinstance(ref, PromiseRef):  # Pekko's PromiseActorRef: Terminated when the ask ends
+            self.watching[ref] = custom
+            if ref.ended:
+                self.send_sys(_DeathNotify(ref, None, None))
+            else:
+                ref.add_watcher(self)
+            return
+        other = _cell_of(ref)
+        self.watching[ref] = custom
+        other.send_sys(_Watch(self, ref))
 
     def unwatch(self, ref: ActorRef[Any]) -> None:
-        other = _cell_of(ref)
-        self.watching.pop(other, None)
-        other.send_sys(_Unwatch(self))
+        self.watching.pop(ref, None)
+        if isinstance(ref, PromiseRef):
+            ref.remove_watcher(self)
+        elif is_local_actor(ref):
+            _cell_of(ref).send_sys(_Unwatch(self, ref))
+
+    def _unwatch_watched(self) -> None:
+        """Pekko's ``unwatchWatchedActors``: a stopping actor leaves the books of what it
+        watches, so they do not keep it as a watcher."""
+        for ref in self.watching:
+            if isinstance(ref, PromiseRef):
+                ref.remove_watcher(self)
+            elif is_local_actor(ref):
+                _cell_of(ref).send_sys(_Unwatch(self, ref))
+        self.watching.clear()
+
+    def _death_notify(self, ref: ActorRef[Any]) -> _DeathNotify:
+        """The notification for ``ref``, this actor's own ref or one of its function refs."""
+        if ref is self.ref:
+            return _DeathNotify(ref, self, self.failure)
+        return _DeathNotify(ref, None, None)
 
     def pipe_to_self[R](self, awaitable: Awaitable[R], adapt: Callable[[Try[R]], T]) -> None:
         if self.stopping:  # from PostStop: its work in flight is cancelled already, so is this
@@ -493,22 +551,26 @@ class ActorCell[T]:
         match m:
             case _StopMsg():
                 self._behavior = _STOPPED
-            case _Watch(watcher):
-                self.watched_by.add(watcher)
-            case _Unwatch(watcher):
-                self.watched_by.discard(watcher)
-            case _DeathNotify(cell, failure):
-                if self.children.get(cell.name) is cell:
+            case _Watch(watcher, watchee):
+                self.watched_by.setdefault(watchee, set()).add(watcher)
+            case _Unwatch(watcher, watchee):
+                watchers = self.watched_by.get(watchee)
+                if watchers is not None:
+                    watchers.discard(watcher)
+                    if not watchers:
+                        del self.watched_by[watchee]
+            case _DeathNotify(ref, cell, failure):
+                if cell is not None and self.children.get(cell.name) is cell:
                     del self.children[cell.name]
-                if cell in self.watching:
-                    custom = self.watching.pop(cell)
+                if ref in self.watching:
+                    custom = self.watching.pop(ref)
                     if custom is not None:
                         self._set(await self._deliver(self._behavior, custom[0]))
                     else:
                         sig = (
-                            ChildFailed(cell.ref, failure)
-                            if failure is not None and cell.parent is self
-                            else Terminated(cell.ref)
+                            ChildFailed(ref, failure)
+                            if failure is not None and cell is not None and cell.parent is self
+                            else Terminated(ref)
                         )
                         self._set(await self._signal(self._behavior, sig))
             case _BackoffRestart() | _ResetRestartCount():
@@ -777,7 +839,7 @@ class ActorCell[T]:
         kids = list(self.children.values())
         self.children.clear()
         for k in kids:
-            self.watching.pop(k, None)
+            self.watching.pop(k.ref, None)
             k.send_sys(_STOP)
         if kids:
             await asyncio.gather(*(k.done for k in kids))
@@ -809,7 +871,7 @@ class ActorCell[T]:
         self.terminated = True
         for m in self._sys or ():
             if isinstance(m, _Watch):
-                self.watched_by.add(m.watcher)
+                self.watched_by.setdefault(m.watchee, set()).add(m.watcher)
         self._sys = None
         holding = _held_by(self._last_live)
         for m in holding.held.stash if holding is not None else ():
@@ -818,14 +880,22 @@ class ActorCell[T]:
         if backing_off is not None and backing_off.stash is not None:
             self._dead_letters(backing_off.stash)  # messages stashed during a backoff
         self._dead_letters(self._user)
-        self.adapters.clear()
-        note = _DeathNotify(self, self.failure)
-        for w in self.watched_by:
-            w.send_sys(note)
-        if self.parent is not None and self.parent not in self.watched_by:
-            self.parent.send_sys(note)
+        self.function_refs.clear()
+        self._unwatch_watched()
+        for watchee, watchers in self.watched_by.items():
+            note = self._death_notify(watchee)
+            for w in watchers:
+                w.send_sys(note)
+        if self.parent is not None and self.parent not in self.watched_by.get(self.ref, ()):
+            self.parent.send_sys(self._death_notify(self.ref))
         if not self.done.done():
             self.done.set_result(None)
+
+
+def death_notification(ref: ActorRef[Any]) -> object:
+    """The system message telling a watcher that ``ref``, which is not an actor of its own (an ask
+    ref), has ended."""
+    return _DeathNotify(ref, None, None)
 
 
 def _cell_of(ref: ActorRef[Any]) -> ActorCell[Any]:

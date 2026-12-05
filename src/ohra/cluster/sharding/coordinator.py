@@ -200,7 +200,7 @@ class CoordinatorState:
     """ShardCoordinator.State (ShardCoordinator.scala 455-521): shard -> region path, and region
     path -> its shards. Regions are keyed by path so a local and a remote ref to the same region
     compare equal. It is the value of the coordinator's LWWRegister, so it travels on the wire.
-    Actor paths carry no uid here, so ``region_nodes`` records each region's node, and
+    The state stores paths, not refs, so no uid: ``region_nodes`` records each region's node, and
     ``region_proxies`` each proxy's. ``unallocated_shards`` is only used if remembered entities is
     enabled."""
 
@@ -975,7 +975,7 @@ def coordinator_behavior(
 
             def watch_state_actors() -> None:
                 """watchStateActors (1174-1202). A region whose node incarnation is not a member
-                is terminated: paths carry no uid here, so its node is recorded in the state (D5).
+                is terminated: the state stores paths, not refs, so its node is recorded (D5).
                 The rest are alive; a local one is watched, a remote one through membership
                 (MemberRemoved)."""
                 members = {m.unique_address for m in cluster.state.members}

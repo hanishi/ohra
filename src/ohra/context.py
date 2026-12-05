@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast, overload
 
 from .mailbox import MailboxSelector
 from .patterns import Replyable, StatusReply, flatten_status, start_ask
-from .ref import ActorRef, FunctionRef
+from .ref import ActorRef
 from .result import Failure, Success, Try
 
 if TYPE_CHECKING:
@@ -145,13 +145,10 @@ class ActorContext[T]:
     def message_adapter[U](self, f: Callable[[U], T]) -> ActorRef[U]:
         """A ref that accepts U and delivers f(u) to this actor. f runs inside the actor. The actor
         keeps the adapter for its lifetime, so create adapters in setup rather than per message."""
-        ref: FunctionRef[U] = FunctionRef(
-            f"{self._cell.path}/$adapter",
-            lambda u: self._cell.send_adapted(lambda: f(u), u),
-            owner=self._cell,
+        # Pekko's spawnMessageAdapter: a FunctionRef child, $$<n>-adapter, with its own uid
+        return self._cell.add_function_ref(
+            lambda u: self._cell.send_adapted(lambda: f(u), u), "adapter"
         )
-        self._cell.adapters.append(ref)
-        return ref
 
     @overload
     def ask[Res](

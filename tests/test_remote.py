@@ -632,3 +632,163 @@ async def test_a_dead_letter_ref_keeps_its_path_when_sent_on():
         assert Serialization.encode(ref, a.remoting.ref_path, canonical=True) == (
             Serialization.encode(RemoteRef(path, a.remoting), a.remoting.ref_path, canonical=True)
         )
+
+
+# --- actor uids on the wire (the uid cases of Pekko's RemoteActorRefProvider -------------------
+# resolveActorRefWithLocalAddress and ActorCell.getChild(name, uid)) ------------------------------
+
+
+def test_split_uid():
+    from ohra.remote.remoting import split_uid
+
+    assert split_uid("ohra://a@h:1/user/x#12") == ("ohra://a@h:1/user/x", 12)
+    assert split_uid("ohra://a@h:1/user/x#-3") == ("ohra://a@h:1/user/x", -3)
+    assert split_uid("ohra://a@h:1/user/x") == ("ohra://a@h:1/user/x", 0)
+    assert split_uid("p#-2147483648") == ("p", -(2**31))
+    assert split_uid("p#2147483647") == ("p", 2**31 - 1)
+    # Pekko's uid is a 32-bit Int written in plain decimal digits
+    for bad in ("y", "+5", " 5", "5 ", "1_0", "\u0663", "", "2147483648", "-2147483649", "1#2"):
+        with pytest.raises(ValueError):
+            split_uid(f"ohra://a@h:1/user/x#{bad}")
+
+
+async def test_resolve_of_a_malformed_uid_is_a_lookup_error():
+    async with node(Behaviors.ignore, "a", free_port()) as a:
+        with pytest.raises(LookupError):
+            a.resolve(f"{a.path}#abc")
+        with pytest.raises(LookupError):
+            a.resolve("ohra://b@127.0.0.1:1/user/x#abc")
+
+
+@remotable
+@dataclass(frozen=True)
+class _SpawnX:
+    name: str
+    reply_to: ActorRef[ActorRef[Greet]]
+
+
+@remotable
+@dataclass(frozen=True)
+class _StopX:
+    name: str
+    reply_to: ActorRef[str]
+
+
+@dataclass(frozen=True)
+class _Stopped:
+    reply_to: ActorRef[str]
+
+
+type _SpawnerMsg = _SpawnX | _StopX | _Stopped
+
+
+def _spawner(got: list[Greet]) -> Behavior[_SpawnerMsg]:
+    """b's guardian: spawns children that collect what they get, and stops them on request,
+    replying once the child has stopped."""
+
+    @Behaviors.receive_message
+    def collect(msg: Greet) -> Behavior[Greet]:
+        got.append(msg)
+        return Behaviors.same
+
+    @Behaviors.receive
+    def receive(ctx: ActorContext[_SpawnerMsg], msg: _SpawnerMsg) -> Behavior[_SpawnerMsg]:
+        match msg:
+            case _SpawnX(name, reply_to):
+                reply_to.tell(ctx.spawn(collect, name))
+            case _StopX(name, reply_to):
+                child = ctx.child(name)
+                assert child is not None
+                ctx.watch_with(child, _Stopped(reply_to))
+                ctx.stop(child)
+            case _Stopped(reply_to):
+                reply_to.tell("stopped")
+        return Behaviors.same
+
+    return receive
+
+
+async def test_a_ref_crosses_the_wire_with_its_uid():
+    got: list[Greet] = []
+    async with (
+        node(Behaviors.ignore, "a", free_port()) as a,
+        ActorSystem(_spawner(got), "b", address=("127.0.0.1", free_port())) as b,
+    ):
+        x: ActorRef[Greet] = await ask(b.resolve(b.path), lambda r: _SpawnX("x", r), timeout=1)
+        remote: ActorRef[Greet] = await ask(
+            a.resolve(b.path), lambda r: _SpawnX("y", r), timeout=1
+        )
+        assert isinstance(remote, RemoteRef)
+        assert "#" not in remote.path
+        assert remote.path.endswith("/user/y")
+        assert remote.uid != 0
+        assert remote.uid == b.resolve(remote.path).uid
+        assert x.uid != remote.uid
+
+
+async def test_stale_uid_message_is_a_dead_letter_after_recreation():
+    from ohra.eventstream import DeadLetter, EventStream
+
+    got: list[Greet] = []
+    async with (
+        node(Behaviors.ignore, "a", free_port()) as a,
+        ActorSystem(_spawner(got), "b", address=("127.0.0.1", free_port())) as b,
+    ):
+        dead: list[DeadLetter] = []
+        b.event_stream.tell(EventStream.Subscribe(DeadLetter, FunctionRef("dl", dead.append)))
+        guardian = a.resolve(b.path)
+        old: ActorRef[Greet] = await ask(guardian, lambda r: _SpawnX("x", r), timeout=1)
+        assert await ask(guardian, lambda r: _StopX("x", r), timeout=1) == "stopped"
+        new: ActorRef[Greet] = await ask(guardian, lambda r: _SpawnX("x", r), timeout=1)
+        assert new.path == old.path and new != old
+        old.tell(Greet("stale", a.ignore_ref))
+        new.tell(Greet("fresh", a.ignore_ref))
+        await eventually(lambda: [g.name for g in got] == ["fresh"])
+        await eventually(
+            lambda: any(isinstance(d.message, Greet) and d.message.name == "stale" for d in dead)
+        )
+        assert [g.name for g in got] == ["fresh"]
+
+
+async def test_plain_path_ref_reaches_the_actor_and_is_unequal_to_the_decoded_one():
+    got: list[Greet] = []
+    async with (
+        node(Behaviors.ignore, "a", free_port()) as a,
+        ActorSystem(_spawner(got), "b", address=("127.0.0.1", free_port())) as b,
+    ):
+        decoded: ActorRef[Greet] = await ask(
+            a.resolve(b.path), lambda r: _SpawnX("x", r), timeout=1
+        )
+        plain = a.resolve(decoded.path)
+        assert plain.uid == 0
+        assert plain != decoded
+        plain.tell(Greet("plain", a.ignore_ref))
+        await eventually(lambda: [g.name for g in got] == ["plain"])
+
+
+async def test_a_payload_ref_with_a_stale_uid_decodes_to_a_dead_letter_ref():
+    from ohra.remote.remoting import EmptyLocalActorRef
+
+    async with ActorSystem(_spawner([]), "a", address=("127.0.0.1", free_port())) as a:
+        assert a.remoting is not None
+        x: ActorRef[Greet] = await ask(a, lambda r: _SpawnX("x", r), timeout=1)
+        ref = a.remoting.resolve_payload(f"{x.path}#{x.uid + 1}")
+        assert isinstance(ref, EmptyLocalActorRef)
+        assert ref.path == x.path
+        assert ref.uid == x.uid + 1
+        assert a.remoting.resolve_payload(f"{x.path}#{x.uid}") is x
+        assert a.remoting.resolve_payload(x.path) is x
+
+
+async def test_a_dead_letter_for_an_unreachable_node_names_the_ref_with_its_uid():
+    from ohra.eventstream import DeadLetter, EventStream
+
+    closed = free_port()
+    async with node(Behaviors.ignore, "b", free_port()) as b:
+        assert b.remoting is not None
+        dead: list[DeadLetter] = []
+        b.event_stream.tell(EventStream.Subscribe(DeadLetter, FunctionRef("dl", dead.append)))
+        ref = RemoteRef(f"ohra://a@127.0.0.1:{closed}/user/x", b.remoting, 7)
+        ref.tell(Greet("nobody home", b.ignore_ref))
+        await eventually(lambda: bool(dead), timeout=3)
+        assert dead[0].recipient == ref

@@ -17,6 +17,7 @@ import contextlib
 import gzip
 import json
 import logging
+import re
 import secrets
 import ssl
 import struct
@@ -26,7 +27,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from ..ref import ActorRef, LocalRef
+from ..ref import UNDEFINED_UID, ActorRef, FunctionRef, LocalRef
 from .serialization import Json, Serialization, SerializationError, remotable
 from .throttler import Direction, Throttler
 from .tls import RotatingKeysSSLEngineProvider
@@ -111,51 +112,55 @@ class RemoteRef[T](ActorRef[T]):
     """A ref to an actor on another node. tell serializes and sends; offer awaits the connection's
     backpressure."""
 
-    __slots__ = ("_path", "_remoting")
+    __slots__ = ("_path", "_remoting", "_uid")
 
-    def __init__(self, path: str, remoting: Remoting) -> None:
+    def __init__(self, path: str, remoting: Remoting, uid: int = UNDEFINED_UID) -> None:
         self._path = path
         self._remoting = remoting
+        self._uid = uid
 
     @property
     def path(self) -> str:
         return self._path
 
+    @property
+    def uid(self) -> int:
+        return self._uid
+
     def tell(self, msg: T) -> None:
-        self._remoting.send(self._path, msg)
+        self._remoting.send(self._path, msg, self._uid)
 
     async def offer(self, msg: T) -> None:
-        await self._remoting.offer(self._path, msg)
+        await self._remoting.offer(self._path, msg, self._uid)
 
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, RemoteRef) and other.path == self._path
-
-    def __hash__(self) -> int:
-        return hash(self._path)
+    def _identity(self) -> tuple[str, int] | None:
+        return (self._path, self._uid)
 
 
 class EmptyLocalActorRef[T](ActorRef[T]):
     """Pekko's EmptyLocalActorRef: what a payload ref to a local path with no actor decodes to.
     It keeps the path and sends what it receives to dead letters."""
 
-    __slots__ = ("_path", "_system")
+    __slots__ = ("_path", "_system", "_uid")
 
-    def __init__(self, system: ActorSystem[Any], path: str) -> None:
+    def __init__(self, system: ActorSystem[Any], path: str, uid: int = UNDEFINED_UID) -> None:
         self._system = system
         self._path = path
+        self._uid = uid
 
     @property
     def path(self) -> str:
         return self._path
 
+    @property
+    def uid(self) -> int:
+        return self._uid
+
     def tell(self, msg: T) -> None:
         self._system.dead_letter(msg, self)
 
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, EmptyLocalActorRef) and other.path == self._path
-
-    def __hash__(self) -> int:
-        return hash(self._path)
+    def _identity(self) -> tuple[str, int] | None:
+        return (self._path, self._uid)
 
 
 class TempRefs:
@@ -183,9 +188,33 @@ class TempRefs:
         return self._by_path.get(path)
 
 
+_UID = re.compile(r"-?[0-9]+")
+
+
+def split_uid(text: str) -> tuple[str, int]:
+    """``path#uid`` → (path, uid), and a plain path → (path, ``UNDEFINED_UID``): Pekko's
+    ``ActorPathExtractor`` reading the uid fragment, a 32-bit Int in decimal digits. ValueError
+    on any other fragment."""
+    path, sep, uid = text.partition("#")
+    if not sep:
+        return path, UNDEFINED_UID
+    if _UID.fullmatch(uid) is None or not -(2**31) <= (n := int(uid)) < 2**31:
+        raise ValueError(f"not a uid in {text!r}")
+    return path, n
+
+
+def with_uid(path: str, uid: int) -> str:
+    """Pekko's ``toSerializationFormat``: the path, then ``#uid`` unless the uid is undefined."""
+    return path if uid == UNDEFINED_UID else f"{path}#{uid}"
+
+
 def resolve_local(system: ActorSystem[Any], path: str) -> ActorRef[Any]:
-    """The local ref at path, walking the actor tree from the root. LookupError if there is
-    none."""
+    """The local ref at path, walking the actor tree from the root; a ``#uid`` suffix must match
+    the actor's uid (Pekko's ``getChild(name, uid)``). LookupError if there is none."""
+    try:
+        path, uid = split_uid(path)
+    except ValueError as e:
+        raise LookupError(str(e)) from None
     root = system.address.root if system.address is not None else f"ohra://{system.name}"
     if not path.startswith(root + "/"):
         raise LookupError(f"{path} is not on this system ({root})")
@@ -198,11 +227,19 @@ def resolve_local(system: ActorSystem[Any], path: str) -> ActorRef[Any]:
             cell = system._system_root  # pyright: ignore[reportPrivateUsage]
         case _:
             raise LookupError(f"{path}: only /user and /system paths resolve")
-    for name in segments[1:]:
+    names = segments[1:]
+    for i, name in enumerate(names):
+        if name.startswith("$$") and i == len(names) - 1:  # Pekko's getFunctionRefOrNobody
+            ref = cell.function_refs.get(name)
+            if ref is None or (uid != UNDEFINED_UID and ref.uid != uid):
+                raise LookupError(f"no actor at {path}")
+            return ref
         child = cell.children.get(name)
         if child is None:
             raise LookupError(f"no actor at {path}")
         cell = child
+    if uid != UNDEFINED_UID and cell.uid != uid:
+        raise LookupError(f"no actor at {path} with uid {uid}")
     return cell.ref
 
 
@@ -264,7 +301,7 @@ class _Association:
         self.remoting = remoting
         self.host, self.port = host, port
         self.writer: asyncio.StreamWriter | None = None
-        self.pending: deque[tuple[str, object, bytes]] = deque()
+        self.pending: deque[tuple[str, int, object, bytes]] = deque()
         self.connected = asyncio.Event()
         self.throttled: asyncio.Queue[bytes] = asyncio.Queue()
         self._pacer: asyncio.Task[None] | None = None
@@ -276,7 +313,7 @@ class _Association:
             writer is not None and writer.transport.get_write_buffer_size() > OUTBOUND_BUFFER_BOUND
         )
 
-    def send(self, path: str, msg: object, frame: bytes) -> None:
+    def send(self, path: str, uid: int, msg: object, frame: bytes) -> None:
         if self.remoting.throttler is not None:
             if self._pacer is None:
                 self._pacer = asyncio.get_running_loop().create_task(self._pace())
@@ -285,9 +322,9 @@ class _Association:
         elif self.writer is not None:
             self.writer.write(frame)
         elif len(self.pending) < QUEUE_BOUND:
-            self.pending.append((path, msg, frame))
+            self.pending.append((path, uid, msg, frame))
         else:
-            self.remoting.system.dead_letter(msg, RemoteRef(path, self.remoting))
+            self.remoting.system.dead_letter(msg, RemoteRef(path, self.remoting, uid))
 
     async def _pace(self) -> None:
         """Writes the queued frames as the throttler admits them; a refused frame is lost
@@ -338,7 +375,7 @@ class _Association:
                 return
             writer.write(self.remoting.hello())
             # only the bytes: keep no message alive
-            frames = [frame for _path, _msg, frame in self.pending]
+            frames = [frame for _path, _uid, _msg, frame in self.pending]
             self.pending.clear()
             for frame in frames:
                 writer.write(frame)
@@ -350,8 +387,8 @@ class _Association:
                 self._pacer.cancel()
             self.remoting.drop(self)
             self.connected.set()
-            for path, msg, _ in self.pending:
-                self.remoting.system.dead_letter(msg, RemoteRef(path, self.remoting))
+            for path, uid, msg, _ in self.pending:
+                self.remoting.system.dead_letter(msg, RemoteRef(path, self.remoting, uid))
             self.pending.clear()
             if writer is not None:
                 await _close(writer)
@@ -408,14 +445,17 @@ class Remoting:
         here."""
         if (
             isinstance(ref, LocalRef | RemoteRef | EmptyLocalActorRef)
+            or (isinstance(ref, FunctionRef) and ref.owner is not None)  # a message adapter
             or ref is self.system
             or ref is self.system.ignore_ref
         ):
             # the system itself is its guardian's path, which resolves on this node
-            return ref.path
+            return with_uid(ref.path, ref.uid)
         return self.temp.register(ref)
 
     def resolve(self, path: str) -> ActorRef[Any]:
+        """A local ref, a temp ref or a RemoteRef for ``path`` or ``path#uid``; a plain path names
+        any incarnation."""
         if path.startswith(self.address.root + "/temp/"):
             ref = self.temp.get(path)
             if ref is None:
@@ -426,7 +466,11 @@ class Remoting:
         if path.startswith(self.address.root + "/"):
             return resolve_local(self.system, path)
         _authority_of(path)  # validates host:port
-        return RemoteRef(path, self)
+        try:
+            base, uid = split_uid(path)
+        except ValueError as e:
+            raise LookupError(str(e)) from None
+        return RemoteRef(base, self, uid)
 
     def resolve_payload(self, path: str) -> ActorRef[Any]:
         """Pekko's resolveActorRef for a ref inside a message: decoding never fails on a local
@@ -434,39 +478,43 @@ class Remoting:
         try:
             return self.resolve(path)
         except LookupError:
+            try:
+                base, uid = split_uid(path)
+            except ValueError:
+                raise LookupError(f"{path}: not a path") from None
             root = self.address.root
-            if path[len(root) :].split("/")[1:2] not in (["user"], ["system"], ["temp"]):
+            if base[len(root) :].split("/")[1:2] not in (["user"], ["system"], ["temp"]):
                 raise
             _log.debug(
                 "Resolve (deserialization) of path [%s] doesn't match an active actor. "
                 "It has probably been stopped, using dead letters.",
                 path,
             )
-            return EmptyLocalActorRef(self.system, path)
+            return EmptyLocalActorRef(self.system, base, uid)
 
     # --- outbound -------------------------------------------------------------------------------
 
-    def send(self, path: str, msg: object) -> None:
+    def send(self, path: str, msg: object, uid: int = UNDEFINED_UID) -> None:
         """Never blocks and never raises for network reasons; raises SerializationError for an
-        unsendable message."""
+        unsendable message. A uid pins the recipient's incarnation, as Pekko's recipient ref."""
         # before touching the network: an unsendable message opens nothing
-        frame = self._frame(path, msg)
+        frame = self._frame(with_uid(path, uid), msg)
         if self._closed:
-            self.system.dead_letter(msg, RemoteRef(path, self))
+            self.system.dead_letter(msg, RemoteRef(path, self, uid))
             return
         association = self._association(path)
         if association.full():  # an offer waits for room instead
-            self.system.dead_letter(msg, RemoteRef(path, self))
+            self.system.dead_letter(msg, RemoteRef(path, self, uid))
             return
-        association.send(path, msg, frame)
+        association.send(path, uid, msg, frame)
 
-    async def offer(self, path: str, msg: object) -> None:
-        frame = self._frame(path, msg)
+    async def offer(self, path: str, msg: object, uid: int = UNDEFINED_UID) -> None:
+        frame = self._frame(with_uid(path, uid), msg)
         if self._closed:
-            self.system.dead_letter(msg, RemoteRef(path, self))
+            self.system.dead_letter(msg, RemoteRef(path, self, uid))
             return
         association = self._association(path)
-        association.send(path, msg, frame)
+        association.send(path, uid, msg, frame)
         await association.drain()
 
     def _frame(self, path: str, msg: object) -> bytes:
@@ -642,11 +690,17 @@ class Remoting:
                 # one bad message must not take the connection and the frames behind it
                 except Exception as e:
                     _log.debug("dead letter: %r", e)
-                    self.system.dead_letter(
-                        message, RemoteRef(to, self) if isinstance(to, str) else self.system
-                    )
+                    self.system.dead_letter(message, self._recipient_of(to))
             case other:
                 _log.debug("unknown frame kind %r", other)
+
+    def _recipient_of(self, to: Json) -> ActorRef[Any]:
+        """The dead letter's recipient for a frame's ``to``: the ref it names, else the system."""
+        if isinstance(to, str):
+            with contextlib.suppress(ValueError):
+                path, uid = split_uid(to)
+                return RemoteRef(path, self, uid)
+        return self.system
 
     def _hello(self, address: Json) -> None:
         if not isinstance(address, dict):

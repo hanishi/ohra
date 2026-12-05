@@ -142,6 +142,14 @@ class ActorSystem[T](ActorRef[T]):
     def path(self) -> str:
         return self._root.path
 
+    @property
+    def uid(self) -> int:
+        """The guardian's uid: the system is its guardian's ref."""
+        return self._root.uid
+
+    def _identity(self) -> tuple[str, int] | None:
+        return (self._root.path, self._root.uid)
+
     def tell(self, msg: T) -> None:
         self._root.send_user(msg)
 
@@ -155,7 +163,8 @@ class ActorSystem[T](ActorRef[T]):
 
     def resolve(self, path: str) -> ActorRef[Any]:
         """The ref at a path: a local actor, a temp ref, or a RemoteRef on another node (needs an
-        address). Pekko's ActorRefResolver."""
+        address). Pekko's ActorRefResolver. A ``#uid`` suffix names one incarnation of the actor;
+        a plain path names whichever lives there."""
         if self.remoting is not None:
             return self.remoting.resolve(path)
         return resolve_local(self, path)

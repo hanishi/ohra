@@ -167,7 +167,8 @@ async def test_serialize_orset_with_actorref_message_sent_between_two_systems():
         to_b = a.resolve(b.path)
         to_b.tell(ORSet[ActorRef[Any]]().add(node, a).add(node, to_b))
         await eventually(lambda: bool(received))
-        assert received[0].elements == {b.resolve(a.path), b.resolve(b.path)}
+        # the system travels as its guardian, path and uid: equal to a ref to that incarnation
+        assert received[0].elements == {b.resolve(f"{a.path}#{a.uid}"), b.resolve(b.path)}
         (echo1,) = (r for r in received[0].elements if r.path == a.path)
         assert await ask(echo1, EchoRequest, timeout=1) == "pong"
 

@@ -10,6 +10,7 @@
 | `StatusReply.success / error / Ack / fromTry / fromTryKeepException`, `StatusReply.ErrorMessage`, `isSuccess`, `getValue`, `getError` | `StatusReply.success / error / ACK / from_try / from_try_keep_exception`, `StatusReply.ErrorMessage`, `is_success`, `value`, `exception` |
 | `ctx.pipeToSelf(future)(Try => T)` | `ctx.pipe_to_self(awaitable, adapt)` with `Success` / `Failure`, or `@ctx.pipe_to_self(awaitable)` over `adapt` |
 | `ctx.messageAdapter` | `ctx.message_adapter` |
+| `ActorRef.path.uid` | `ActorRef.uid` (`ref.path` is the plain path string) |
 | `spawn`, `spawnAnonymous`, `ctx.stop(child)` | same |
 | `watch`, `watchWith`, `Terminated`, `ChildFailed`, `DeathPactException` | same; `DeathPactError` |
 | `PreRestart`, `PostStop` | same |

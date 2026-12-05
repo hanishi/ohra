@@ -129,6 +129,10 @@ async def watch_quarantines() -> None:
         )
 ```
 
+### System messages
+
+System messages, such as those remote `watch` will send, get Artery's acked delivery. Each association numbers them, keeps each one until the receiver acks it, and resends the unacknowledged ones every `system_message_resend_interval`, so they arrive exactly once and in order. A dropped connection loses none of them: they are resent on the next one, and the peer is not quarantined. A peer that restarts gets a new incarnation, and the messages still unacknowledged by the old one are dead letters. Delivery gives up when nothing has been acked for `give_up_system_message_after` (six hours), or when more than `system_message_buffer_size` messages are unacknowledged. Either way the association is quarantined, because the peer may have missed a message it can never get again.
+
 ### TLS
 
 Plain remoting trusts the network: any host that reaches the port can send any `@remotable` message to any actor, join a cluster, or send gossip in a member's name. `ssl=RotatingKeysSSLEngineProvider()` closes that. It is Apache Pekko's `RotatingKeysSSLEngineProvider`: both sides of every connection present a certificate, both certificates must chain to the cluster's CA, and the peer's certificate must share a subject name (its common name or a DNS alternative name) with this node's own. The connection runs TLS 1.3.

@@ -4,9 +4,9 @@
         greeter = system.resolve("ohra://b@10.0.0.2:2552/user/greeter")
         greeter.tell(Greet("pekko", reply_to))        # Greet is @remotable
 
-Modelled on Apache Pekko's Artery, with its handshake and quarantine, and narrowed: no membership,
-no remote watch. A node has a UniqueAddress (host, port, and a uid per incarnation). Frames are
-length-prefixed JSON, gzipped over 32 KiB.
+Modelled on Apache Pekko's Artery, with its handshake, quarantine and acked system-message
+delivery, and narrowed: no membership, no remote watch. A node has a UniqueAddress (host, port,
+and a uid per incarnation). Frames are length-prefixed JSON, gzipped over 32 KiB.
 A message for a path nobody owns is a dead letter on the receiving node.
 """
 
@@ -247,6 +247,19 @@ def pack(obj: Json) -> bytes:
     return _framed(json.dumps(obj, separators=(",", ":")).encode())
 
 
+def _bounded(obj: Json) -> bytes:
+    return _checked(json.dumps(obj, separators=(",", ":")).encode())
+
+
+def _checked(body: bytes) -> bytes:
+    # before compression: the receiver bounds the inflated body by the same limit
+    if len(body) > MAX_FRAME:
+        raise SerializationError(
+            f"message of {len(body)} bytes exceeds the {MAX_FRAME} byte frame limit"
+        )
+    return _framed(body)
+
+
 def _framed(body: bytes) -> bytes:
     """The length, then the body: gzipped when over COMPRESS_ABOVE, with mtime=0 so the same
     body is the same bytes. JSON never starts with 0x1f, so gzip's magic marks it."""
@@ -343,6 +356,10 @@ class Remoting:
         self._flushed = asyncio.Event()
         self._termination_hints: set[Cancellable] = set()
         self._remove_quarantined: Cancellable | None = None
+        from .system_message_delivery import SystemMessageAcker
+
+        self._acker = SystemMessageAcker(address, self.send_control)
+        self._ack_reply_to = json.dumps(Serialization.encode(address, str), separators=(",", ":"))
         self.listening = asyncio.Event()
         """Set once listen() has run, however it went: the cluster waits for it before joining."""
 
@@ -403,6 +420,11 @@ class Remoting:
     def send(self, path: str, msg: object, uid: int = UNDEFINED_UID) -> None:
         """Never blocks and never raises for network reasons; raises SerializationError for an
         unsendable message. A uid pins the recipient's incarnation, as Pekko's recipient ref."""
+        from .system_message_delivery import AckedDeliveryMessage
+
+        if isinstance(msg, AckedDeliveryMessage):
+            self._send_system(path, msg, uid)
+            return
         # before touching the network: an unsendable message opens nothing
         frame = self._frame(with_uid(path, uid), msg)
         if self._closed:
@@ -415,6 +437,11 @@ class Remoting:
         association.send(path, uid, msg, frame)
 
     async def offer(self, path: str, msg: object, uid: int = UNDEFINED_UID) -> None:
+        from .system_message_delivery import AckedDeliveryMessage
+
+        if isinstance(msg, AckedDeliveryMessage):
+            self._send_system(path, msg, uid)  # its delivery holds it until acked
+            return
         frame = self._frame(with_uid(path, uid), msg)
         if self._closed:
             self.system.dead_letter(msg, RemoteRef(path, self, uid))
@@ -423,22 +450,36 @@ class Remoting:
         association.send(path, uid, msg, frame)
         await association.drain()
 
+    def _send_system(self, path: str, msg: object, uid: int) -> None:
+        """Pekko's send of a system message: through the association's acked delivery. The
+        message is encoded to JSON text once; each numbering splices it into a frame."""
+        wire = json.dumps(Serialization.encode(msg, self.ref_path), separators=(",", ":"))
+        # before touching the network, with a seq longer than any real one: an unsendable
+        # message opens nothing and numbers nothing
+        self.system_frame(with_uid(path, uid), wire, 2**63)
+        if self._closed:
+            self.system.dead_letter(msg, RemoteRef(path, self, uid))
+            return
+        self.association(_address_of(path)).send_system(path, uid, msg, wire)
+
     def _frame(self, path: str, msg: object) -> bytes:
-        body = json.dumps(
+        return _bounded(
             {
                 "kind": "msg",
                 "to": path,
                 "from": None,
                 "message": Serialization.encode(msg, self.ref_path),
-            },
-            separators=(",", ":"),
+            }
+        )
+
+    def system_frame(self, to: str, wire: str, seq_no: int) -> bytes:
+        """A system message's frame, numbered for acked delivery; acks go to ``ack_reply_to``.
+        ``wire`` is the message's JSON text."""
+        body = (
+            f'{{"kind":"sys","to":{json.dumps(to)},"seq":{seq_no},'
+            f'"ack_reply_to":{self._ack_reply_to},"message":{wire}}}'
         ).encode()
-        # before compression: the receiver bounds the inflated body by the same limit
-        if len(body) > MAX_FRAME:
-            raise SerializationError(
-                f"message of {len(body)} bytes exceeds the {MAX_FRAME} byte frame limit"
-            )
-        return _framed(body)
+        return _checked(body)
 
     def ctl_frame(self, msg: object) -> bytes:
         """A control message's frame: the handshake, quarantine and termination messages."""
@@ -698,6 +739,7 @@ class Remoting:
     def _handle_control(self, control: object) -> None:
         from .control import ActorSystemTerminating, ActorSystemTerminatingAck, Quarantined
         from .quarantined_event import ThisActorSystemQuarantinedEvent
+        from .system_message_delivery import Ack, Nack
 
         match control:
             case Quarantined(from_, to) if to == self.address:
@@ -718,6 +760,14 @@ class Remoting:
                 if self._flushing and not self._flush_remaining:
                     _log.debug("Flushing completed")
                     self._flushed.set()
+            case Ack(seq_no, from_):
+                association = self._associations.get(from_.address)
+                if association is not None:
+                    association.system_delivery.ack(seq_no)
+            case Nack(seq_no, from_):
+                association = self._associations.get(from_.address)
+                if association is not None:
+                    association.system_delivery.nack(seq_no)
             case _:
                 _log.debug("unknown control message %r", control)
 
@@ -727,22 +777,40 @@ class Remoting:
             return
         match frame.get("kind"):
             case "msg":
-                to, wire = frame.get("to"), frame.get("message")
-                message: object = wire  # the dead letter's message, if decoding fails
+                self._deliver(frame)
+            case "sys":
+                # SystemMessageAcker: acked before the message is decoded, as Pekko's
+                seq, reply = frame.get("seq"), frame.get("ack_reply_to")
                 try:
-                    message = Serialization.decode(wire, self.resolve_payload)
-                    if not isinstance(to, str):
-                        raise LookupError("frame has no recipient")
-                    target = self.resolve(to)
-                    if isinstance(target, RemoteRef):
-                        raise LookupError(f"{to} is not on this node")
-                    target.tell(message)
-                # one bad message must not take the connection and the frames behind it
+                    ack_reply_to = Serialization.decode(reply, self.resolve_payload)
                 except Exception as e:
-                    _log.debug("dead letter: %r", e)
-                    self.system.dead_letter(message, self._recipient_of(to))
+                    ack_reply_to = e
+                if (
+                    not isinstance(seq, int)
+                    or not isinstance(ack_reply_to, UniqueAddress)
+                    or ack_reply_to.address == self.address.address
+                ):
+                    _log.debug("malformed system message frame %r", frame)
+                elif self._acker.receive(seq, ack_reply_to, str(ack_reply_to.address)):
+                    self._deliver(frame)
             case other:
                 _log.debug("unknown frame kind %r", other)
+
+    def _deliver(self, frame: dict[str, Json]) -> None:
+        to, wire = frame.get("to"), frame.get("message")
+        message: object = wire  # the dead letter's message, if decoding fails
+        try:
+            message = Serialization.decode(wire, self.resolve_payload)
+            if not isinstance(to, str):
+                raise LookupError("frame has no recipient")
+            target = self.resolve(to)
+            if isinstance(target, RemoteRef):
+                raise LookupError(f"{to} is not on this node")
+            target.tell(message)
+        # one bad message must not take the connection and the frames behind it
+        except Exception as e:
+            _log.debug("dead letter: %r", e)
+            self.system.dead_letter(message, self._recipient_of(to))
 
     def _recipient_of(self, to: Json) -> ActorRef[Any]:
         """The dead letter's recipient for a frame's ``to``: the ref it names, else the system."""
@@ -822,6 +890,7 @@ class Remoting:
             self._remove_quarantined.cancel()
         for association in self._associations.values():
             association.cancel_timers()
+            association.system_delivery.stop()
         if self._server is not None:
             self._server.close()
         for task in list(self._tasks):

@@ -21,6 +21,13 @@ class RemoteSettings:
       connections, as ``shutdown-flush-timeout``.
     - ``propagate_harmless_quarantine_events``: log a harmless quarantine's drops at warning, as
       ``propagate-harmless-quarantine-events``.
+    - ``system_message_buffer_size``: past this many unacknowledged system messages to one peer,
+      the association is quarantined, as ``system-message-buffer-size``.
+    - ``system_message_resend_interval``: unacknowledged system messages are resent this often,
+      as ``system-message-resend-interval``.
+    - ``give_up_system_message_after``: with system messages unacknowledged this long since the
+      last ack, delivery gives up and the association is quarantined, as
+      ``give-up-system-message-after``.
     """
 
     handshake_timeout: float = 20.0
@@ -30,6 +37,9 @@ class RemoteSettings:
     remove_quarantined_association_after: float = 3600.0
     shutdown_flush_timeout: float = 1.0
     propagate_harmless_quarantine_events: bool = False
+    system_message_buffer_size: int = 20000
+    system_message_resend_interval: float = 1.0
+    give_up_system_message_after: float = 21600.0
 
     def __post_init__(self) -> None:
         for f in fields(self):

@@ -5,16 +5,18 @@ test under the leak check."""
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import AsyncExitStack
 from typing import Any
 
 import pytest
 
-from ohra import ActorSystem, AskTimeoutError
+from ohra import ActorSystem, AskTimeoutError, EventStream, ThisActorSystemQuarantinedEvent
 from ohra.cluster.core import Cluster, MemberRemoved, Subscribe
 from ohra.patterns import ask
 from ohra.ref import FunctionRef
 from ohra.cluster.sbr import SplitBrainResolverSettings, _Resolver  # pyright: ignore[reportPrivateUsage]
+from ohra.remote import UniqueAddress
 from ohra.remote.throttler import Blackhole, Direction, Throttler
 from ohra.testkit.multi_node_spec import crash
 
@@ -214,3 +216,44 @@ async def test_a_node_restarted_on_its_port_inside_the_margin_hosts_no_shard_twi
                 break
         else:
             raise AssertionError("the restarted node's region never hosted anything")
+
+
+# --- ThisActorSystemQuarantinedEvent (SplitBrainResolver.thisActorSystemWasQuarantined) ------
+
+
+async def test_a_node_quarantined_by_a_member_downs_itself():
+    p1, p2 = sorted((free_port(), free_port()))
+    async with AsyncExitStack() as stack:
+        nodes = [
+            await stack.enter_async_context(cluster_node("c", p, [p1], **SBR)) for p in (p1, p2)
+        ]
+        await eventually(lambda: all(all_up(n, 2) for n in nodes), timeout=5)
+        a, b = nodes
+        assert a.address and b.address
+        a.event_stream.tell(
+            EventStream.Publish(ThisActorSystemQuarantinedEvent(a.address, b.address))
+        )
+        await eventually(lambda: Cluster(a).is_terminated, timeout=5)
+
+
+async def test_a_quarantine_by_a_non_member_is_ignored(caplog: pytest.LogCaptureFixture):
+    caplog.set_level(logging.DEBUG)
+    p1, p2 = sorted((free_port(), free_port()))
+    async with AsyncExitStack() as stack:
+        nodes = [
+            await stack.enter_async_context(cluster_node("c", p, [p1], **SBR)) for p in (p1, p2)
+        ]
+        await eventually(lambda: all(all_up(n, 2) for n in nodes), timeout=5)
+        a = nodes[0]
+        assert a.address
+        stranger = UniqueAddress("127.0.0.1", free_port(), 7, "c")
+        a.event_stream.tell(
+            EventStream.Publish(ThisActorSystemQuarantinedEvent(a.address, stranger))
+        )
+        await eventually(
+            lambda: any(
+                "quarantined this system but is not part of cluster" in r.getMessage()
+                for r in caplog.records
+            )
+        )
+        assert all_up(a, 2) and not Cluster(a).is_terminated

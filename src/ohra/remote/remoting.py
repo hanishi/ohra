@@ -4,9 +4,9 @@
         greeter = system.resolve("ohra://b@10.0.0.2:2552/user/greeter")
         greeter.tell(Greet("pekko", reply_to))        # Greet is @remotable
 
-Modelled on Apache Pekko's Artery and narrowed: no membership, no remote watch, no quarantine. A
-node has a UniqueAddress (host, port, and a uid per incarnation). Frames are length-prefixed JSON,
-gzipped over 32 KiB.
+Modelled on Apache Pekko's Artery, with its handshake and quarantine, and narrowed: no membership,
+no remote watch. A node has a UniqueAddress (host, port, and a uid per incarnation). Frames are
+length-prefixed JSON, gzipped over 32 KiB.
 A message for a path nobody owns is a dead letter on the receiving node.
 """
 
@@ -19,16 +19,16 @@ import json
 import logging
 import re
 import secrets
-import ssl
 import struct
 import weakref
 import zlib
-from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ..eventstream import EventStream
 from ..ref import UNDEFINED_UID, ActorRef, FunctionRef, LocalRef
 from .serialization import Json, Serialization, SerializationError, remotable
+from .settings import RemoteSettings
 from .throttler import Direction, Throttler
 from .tls import RotatingKeysSSLEngineProvider
 
@@ -40,9 +40,6 @@ QUEUE_BOUND = 1000  # frames held for a peer while its connection is being opene
 # bytes a connected peer may leave unread before tells to it are dead letters, as Pekko's
 # outbound-message-queue-size: a peer that stopped reading must not grow memory without end
 OUTBOUND_BUFFER_BOUND = MAX_FRAME
-# how long closing a connection waits for its unsent bytes and the peer's close, as Pekko's
-# shutdown-flush-timeout: a frozen or partitioned peer must not hold up termination
-SHUTDOWN_FLUSH_TIMEOUT = 1.0
 # how long closing a TLS connection waits for the peer's close_notify, as Pekko's
 # shutdown-flush-timeout: a frozen or partitioned peer must not hold up termination
 TLS_SHUTDOWN_TIMEOUT = 1.0
@@ -52,7 +49,10 @@ TLS_HANDSHAKE_TIMEOUT = 5.0
 
 if TYPE_CHECKING:
     from ..cell import ActorCell
+    from ..scheduler import Cancellable
     from ..system import ActorSystem
+    from .association import Association
+    from .control import HandshakeReq
 
 
 @remotable
@@ -281,130 +281,30 @@ async def read_frame(reader: asyncio.StreamReader) -> Json | None:
     return json.loads(body)
 
 
-def _authority_of(path: str) -> tuple[str, int]:
-    """(host, port) from ohra://name@host:port/...; LookupError if the path is not shaped like
+def _address_of(path: str) -> Address:
+    """The Address of ohra://name@host:port/...; LookupError if the path is not shaped like
     that."""
     parts = path.split("/", 3)
     if len(parts) < 4 or not path.startswith("ohra://") or "@" not in parts[2]:
         raise LookupError(f"{path} is not a remote path (ohra://name@host:port/...)")
-    _, _, hostport = parts[2].rpartition("@")
+    name, _, hostport = parts[2].rpartition("@")
     host, _, port = hostport.rpartition(":")
     if not host or not port.isdigit():
         raise LookupError(f"{path} has no host:port")
-    return host, int(port)
-
-
-class _Association:
-    """The outbound connection to one peer address, opened on first use."""
-
-    def __init__(self, remoting: Remoting, host: str, port: int) -> None:
-        self.remoting = remoting
-        self.host, self.port = host, port
-        self.writer: asyncio.StreamWriter | None = None
-        self.pending: deque[tuple[str, int, object, bytes]] = deque()
-        self.connected = asyncio.Event()
-        self.throttled: asyncio.Queue[bytes] = asyncio.Queue()
-        self._pacer: asyncio.Task[None] | None = None
-        self.task = asyncio.get_running_loop().create_task(self._run())
-
-    def full(self) -> bool:
-        writer = self.writer
-        return (
-            writer is not None and writer.transport.get_write_buffer_size() > OUTBOUND_BUFFER_BOUND
-        )
-
-    def send(self, path: str, uid: int, msg: object, frame: bytes) -> None:
-        if self.remoting.throttler is not None:
-            if self._pacer is None:
-                self._pacer = asyncio.get_running_loop().create_task(self._pace())
-                self.remoting._track(self._pacer)  # pyright: ignore[reportPrivateUsage]
-            self.throttled.put_nowait(frame)
-        elif self.writer is not None:
-            self.writer.write(frame)
-        elif len(self.pending) < QUEUE_BOUND:
-            self.pending.append((path, uid, msg, frame))
-        else:
-            self.remoting.system.dead_letter(msg, RemoteRef(path, self.remoting, uid))
-
-    async def _pace(self) -> None:
-        """Writes the queued frames as the throttler admits them; a refused frame is lost
-        silently, as Pekko's blackhole."""
-        await self.connected.wait()
-        while True:
-            frame = await self.throttled.get()
-            throttler = self.remoting.throttler
-            if throttler is None or await throttler.admit(
-                self.host, self.port, Direction.SEND, len(frame)
-            ):
-                if self.writer is not None:
-                    self.writer.write(frame)
-
-    async def drain(self) -> None:
-        await self.connected.wait()
-        if self.writer is not None:
-            # the connection died under us: the frame is a lost tell, as any
-            with contextlib.suppress(OSError):
-                await self.writer.drain()
-
-    async def _run(self) -> None:
-        tls = self.remoting.tls
-        writer: asyncio.StreamWriter | None = None
-        # every way out, a cancelled connect included, releases the offers waiting on connected
-        try:
-            try:
-                if tls is None:
-                    reader, writer = await asyncio.open_connection(self.host, self.port)
-                else:
-                    reader, writer = await asyncio.open_connection(
-                        self.host,
-                        self.port,
-                        ssl=tls.client_context(),
-                        server_hostname=self.host,
-                        ssl_handshake_timeout=TLS_HANDSHAKE_TIMEOUT,
-                        ssl_shutdown_timeout=TLS_SHUTDOWN_TIMEOUT,
-                    )
-                    reason = tls.verify_session(writer.get_extra_info("peercert"))
-                    if reason is not None:
-                        raise ssl.SSLCertVerificationError(None, reason)
-            except OSError as e:
-                if isinstance(e, ssl.SSLError):
-                    _log.warning("TLS connection to %s:%s failed: %s", self.host, self.port, e)
-                else:
-                    # every tick to a dead peer: keep it quiet
-                    _log.debug("cannot connect to %s:%s: %s", self.host, self.port, e)
-                return
-            writer.write(self.remoting.hello())
-            # only the bytes: keep no message alive
-            frames = [frame for _path, _uid, _msg, frame in self.pending]
-            self.pending.clear()
-            for frame in frames:
-                writer.write(frame)
-            self.writer = writer
-            self.connected.set()
-            await self.remoting.read_loop(reader)
-        finally:
-            if self._pacer is not None:
-                self._pacer.cancel()
-            self.remoting.drop(self)
-            self.connected.set()
-            for path, uid, msg, _ in self.pending:
-                self.remoting.system.dead_letter(msg, RemoteRef(path, self.remoting, uid))
-            self.pending.clear()
-            if writer is not None:
-                await _close(writer)
+    return Address(name, host, int(port))
 
 
 def _reject(writer: asyncio.StreamWriter, reason: str) -> None:
     _log.warning("rejecting TLS connection from %s: %s", writer.get_extra_info("peername"), reason)
 
 
-async def _close(writer: asyncio.StreamWriter) -> None:
-    """Close, waiting at most SHUTDOWN_FLUSH_TIMEOUT for the unsent bytes to go out; past it the
-    connection is dropped. A close waits for its buffer to empty, which a peer that stopped
-    reading never lets happen."""
+async def close_writer(writer: asyncio.StreamWriter, timeout: float) -> None:
+    """Close, waiting at most ``timeout`` (Pekko's shutdown-flush-timeout) for the unsent bytes to
+    go out; past it the connection is dropped. A close waits for its buffer to empty, which a
+    peer that stopped reading never lets happen."""
     writer.close()
     try:
-        async with asyncio.timeout(SHUTDOWN_FLUSH_TIMEOUT):
+        async with asyncio.timeout(timeout):
             await writer.wait_closed()
     except TimeoutError:
         writer.transport.abort()
@@ -423,20 +323,26 @@ class Remoting:
         system: ActorSystem[Any],
         address: UniqueAddress,
         tls: RotatingKeysSSLEngineProvider | None = None,
+        settings: RemoteSettings | None = None,
     ) -> None:
         self.system = system
+        self.settings = settings or RemoteSettings()
         self.address = address
         self.tls = tls
         """Set when connections run over TLS, both ways."""
         self.throttler: Throttler | None = None
         """The test transport: set by the multi-node testkit's `test_transport(on=True)`."""
         self.temp = TempRefs(address.root)
-        self._associations: dict[tuple[str, int], _Association] = {}
+        self._associations: dict[Address, Association] = {}
         self._inbound: dict[tuple[str, int], set[asyncio.StreamWriter]] = {}
-        self._peers: dict[tuple[str, int], int] = {}  # last uid seen per peer address
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._closed = False
+        self._flushing = False
+        self._flush_remaining: set[UniqueAddress] = set()
+        self._flushed = asyncio.Event()
+        self._termination_hints: set[Cancellable] = set()
+        self._remove_quarantined: Cancellable | None = None
         self.listening = asyncio.Event()
         """Set once listen() has run, however it went: the cluster waits for it before joining."""
 
@@ -465,7 +371,7 @@ class Remoting:
             return self.system.ignore_ref
         if path.startswith(self.address.root + "/"):
             return resolve_local(self.system, path)
-        _authority_of(path)  # validates host:port
+        _address_of(path)  # validates host:port
         try:
             base, uid = split_uid(path)
         except ValueError as e:
@@ -502,7 +408,7 @@ class Remoting:
         if self._closed:
             self.system.dead_letter(msg, RemoteRef(path, self, uid))
             return
-        association = self._association(path)
+        association = self.association(_address_of(path))
         if association.full():  # an offer waits for room instead
             self.system.dead_letter(msg, RemoteRef(path, self, uid))
             return
@@ -513,7 +419,7 @@ class Remoting:
         if self._closed:
             self.system.dead_letter(msg, RemoteRef(path, self, uid))
             return
-        association = self._association(path)
+        association = self.association(_address_of(path))
         association.send(path, uid, msg, frame)
         await association.drain()
 
@@ -534,26 +440,34 @@ class Remoting:
             )
         return _framed(body)
 
-    def _association(self, path: str) -> _Association:
-        key = _authority_of(path)
-        association = self._associations.get(key)
+    def ctl_frame(self, msg: object) -> bytes:
+        """A control message's frame: the handshake, quarantine and termination messages."""
+        return pack({"kind": "ctl", "message": Serialization.encode(msg, self.ref_path)})
+
+    def association(self, address: Address) -> Association:
+        """Pekko's ``association(remoteAddress)``: the one association to ``address``, created
+        on first use. ValueError for this system's own address."""
+        association = self._associations.get(address)
         if association is None:
-            association = self._associations[key] = _Association(self, *key)
-            self._track(association.task)
+            if address == self.address.address:
+                raise ValueError(f"Unexpected association to local address {address}")
+            from .association import Association
+
+            association = self._associations[address] = Association(self, address)
         return association
 
-    def drop(self, association: _Association) -> None:
-        if self._associations.get((association.host, association.port)) is association:
-            del self._associations[(association.host, association.port)]
+    @property
+    def remote_addresses(self) -> frozenset[Address]:
+        """Pekko's ``remoteAddresses``: the addresses with an association."""
+        return frozenset(self._associations)
 
-    def hello(self) -> bytes:
-        a = self.address
-        return pack(
-            {
-                "kind": "hello",
-                "address": {"host": a.host, "port": a.port, "uid": a.uid, "name": a.name},
-            }
-        )
+    def complete_handshake(self, peer: UniqueAddress) -> None:
+        self.association(peer.address).complete_handshake(peer)
+
+    def send_control(self, to: Address, msg: object) -> None:
+        """Pekko's ``sendControl``: through this node's own association to ``to``."""
+        if not self._closed:
+            self.association(to).send_control(msg)
 
     # --- inbound --------------------------------------------------------------------------------
 
@@ -565,8 +479,36 @@ class Remoting:
                 self._server = await asyncio.start_server(
                     self._accept, self.address.host, self.address.port
                 )
+                self._start_remove_quarantined_association_task()
         finally:
             self.listening.set()
+
+    def _start_remove_quarantined_association_task(self) -> None:
+        after = self.settings.remove_quarantined_association_after
+        self._remove_quarantined = self.system.scheduler.schedule_with_fixed_delay(
+            after, after / 2, lambda: self._remove_unused_quarantined(after)
+        )
+
+    def _remove_unused_quarantined(self, after: float) -> None:
+        """AssociationRegistry.removeUnusedQuarantined: an association unused for ``after``
+        whose uid is quarantined or unknown is forgotten."""
+        if self._closed:
+            return
+        now = self.system.scheduler.current_time
+        for address, association in list(self._associations.items()):
+            state = association.state
+            if now - state.last_used >= after and (
+                state.unique_remote_address is None or state.is_quarantined()
+            ):
+                del self._associations[address]
+                association.removed_after_quarantined()
+
+    def quarantine(
+        self, address: Address, uid: int | None, reason: str, harmless: bool = False
+    ) -> None:
+        """ArteryTransport.quarantine: nothing more is delivered to or from ``uid`` at
+        ``address``; ignored unless ``uid`` is the association's current one."""
+        self.association(address).quarantine(reason, uid, harmless)
 
     async def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self._track(asyncio.current_task())
@@ -593,89 +535,197 @@ class Remoting:
                 if reason is not None:
                     _reject(writer, reason)
                     return
-            writer.write(self.hello())
             await self.read_loop(reader, writer)
         finally:
-            await _close(writer)
+            await close_writer(writer, self.settings.shutdown_flush_timeout)
 
-    async def read_loop(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter | None = None
-    ) -> None:
-        peer: tuple[str, int] | None = None
+    async def read_loop(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """One inbound connection. Every frame passes the throttler, then Pekko's
+        InboundHandshake: the connection's origin is the peer of its first HandshakeReq to this
+        node, and frames before it are dropped."""
+        from .control import HandshakeReq, HandshakeRsp
+
+        origin: UniqueAddress | None = None
+        claimed: UniqueAddress | None = None  # who the first HandshakeReq says it is from
         try:
             while (frame := await read_frame(reader)) is not None:
-                if isinstance(frame, dict) and frame.get("kind") == "hello":
-                    address = frame.get("address")
-                    if isinstance(address, dict):
-                        host, port = address.get("host"), address.get("port")
-                        if isinstance(host, str) and isinstance(port, int):
-                            peer = (host, port)
-                            if writer is not None:
-                                self._inbound.setdefault(peer, set()).add(writer)
-                elif (
+                control = self._control_of(frame)
+                if claimed is None and isinstance(control, HandshakeReq):
+                    claimed = control.from_
+                    self._inbound.setdefault((claimed.host, claimed.port), set()).add(writer)
+                if (
                     self.throttler is not None
-                    and peer is not None
+                    and claimed is not None
                     # ponytail: re-packs the frame for its size; the test transport only
-                    and not await self.throttler.admit(*peer, Direction.RECEIVE, len(pack(frame)))
+                    and not await self.throttler.admit(
+                        claimed.host, claimed.port, Direction.RECEIVE, len(pack(frame))
+                    )
                 ):
                     continue
-                self._handle(frame)
+                if isinstance(control, HandshakeReq):
+                    if self._on_handshake_req(control) and origin is None:
+                        origin = control.from_
+                elif isinstance(control, HandshakeRsp):
+                    # InboundHandshake, before the quarantine check, as in Pekko's control stream
+                    association = self.association(control.from_.address)
+                    association.state.last_used = self.system.scheduler.current_time
+                    association.complete_handshake(control.from_)
+                elif origin is None:
+                    self._drop_unknown(frame, claimed)
+                elif self._dropped_as_quarantined(frame, control, origin):
+                    pass
+                elif control is not None:
+                    self._handle_control(control)
+                else:
+                    self._handle(frame)
         # json.loads raises RecursionError, not ValueError, on a frame nested too deep
         except (ValueError, RecursionError, OSError) as e:
             _log.warning("closing connection: %s", e)
         finally:
-            if peer is not None and writer is not None:
-                writers = self._inbound.get(peer)
+            if claimed is not None:
+                key = (claimed.host, claimed.port)
+                writers = self._inbound.get(key)
                 if writers is not None:
                     writers.discard(writer)
                     if not writers:
-                        del self._inbound[peer]
+                        del self._inbound[key]
+
+    def _control_of(self, frame: Json) -> object:
+        """The decoded message of a ``ctl`` frame, else None."""
+        if not isinstance(frame, dict) or frame.get("kind") != "ctl":
+            return None
+        try:
+            return Serialization.decode(frame.get("message"), self.resolve_payload)
+        except Exception as e:
+            _log.debug("malformed control frame: %r", e)
+            return None
+
+    def _on_handshake_req(self, req: HandshakeReq) -> bool:
+        """InboundHandshake's onHandshakeReq: True if it was for this node."""
+        from .control import HandshakeRsp
+
+        if req.to != self.address.address:
+            _log.warning(
+                "Dropping Handshake Request from [%s] addressed to unknown local address [%s]. "
+                "Local address is [%s]. Check that the sending system uses the same address to "
+                "contact recipient system as defined in the 'address=' of the recipient system. "
+                "The name of the ActorSystem must also match.",
+                req.from_,
+                req.to,
+                self.address.address,
+            )
+            return False
+        self.complete_handshake(req.from_)
+        self.send_control(req.from_.address, HandshakeRsp(self.address))
+        return True
+
+    def _dropped_as_quarantined(self, frame: Json, control: object, origin: UniqueAddress) -> bool:
+        """InboundQuarantineCheck: a frame from a quarantined incarnation is dropped, and the
+        sender is told, unless the quarantine is harmless or the frame is a heartbeat or a
+        Quarantined."""
+        from .control import HeartbeatMessage, Quarantined
+
+        association = self.association(origin.address)
+        if not association.state.is_quarantined(origin.uid):
+            return False
+        message = control
+        if message is None and isinstance(frame, dict):
+            try:
+                message = Serialization.decode(frame.get("message"), self.resolve_payload)
+            except Exception:
+                message = frame.get("message")
+        name = type(message).__name__
+        if (
+            not self.settings.propagate_harmless_quarantine_events
+            and association.state.quarantined_but_harmless(origin.uid)
+        ):
+            _log.info(
+                "Message [%s] from [%s#%s] was dropped. "
+                "The system is quarantined but the UID is known to be harmless.",
+                name,
+                origin.address,
+                origin.uid,
+            )
+            return True
+        _log.debug(
+            "Dropping message [%s] from [%s#%s] because the system is quarantined",
+            name,
+            origin.address,
+            origin.uid,
+        )
+        # avoid starting outbound stream for heartbeats
+        if not isinstance(message, Quarantined | HeartbeatMessage):
+            self.send_control(origin.address, Quarantined(self.address, origin))
+        return True
+
+    def _drop_unknown(self, frame: Json, claimed: UniqueAddress | None) -> None:
+        uid = claimed.uid if claimed is not None else "unknown"
+        message = frame.get("message") if isinstance(frame, dict) else frame
+        to = frame.get("to") if isinstance(frame, dict) else None
+        self.system.dropped(
+            message,
+            f"Unknown system with UID [{uid}]. This system with UID [{self.address.uid}] was "
+            "probably restarted. Messages will be accepted when new handshake has been completed.",
+            self._recipient_of(to),
+        )
 
     async def disconnect(self, host: str, port: int, abort: bool = False) -> None:
-        """Closes the association to (host, port) and every connection accepted from it, by
-        abort or gracefully. It returns once the connections it closed are gone; a new connection
-        the peer opens afterwards is allowed. The next send to the peer opens a new association."""
+        """Closes the connections of every association at (host, port) and every connection
+        accepted from it, by abort or gracefully. It returns once the connections it closed are
+        gone; a new connection the peer opens afterwards is allowed. The associations keep their
+        state, and the next send opens a new connection."""
         key = (host, port)
-        association = self._associations.get(key)
+        associations = [a for k, a in self._associations.items() if (k.host, k.port) == key]
         writers = list(self._inbound.get(key, ()))
-        if association is not None and association.writer is None:
-            association.task.cancel()  # still connecting
-        for writer in [
-            *writers,
-            *([association.writer] if association and association.writer else []),
-        ]:
+        for writer in writers:
             if abort:
                 writer.transport.abort()
             writer.close()
+        await asyncio.gather(*(a.close_connection(abort) for a in associations))
         try:
-            async with asyncio.timeout(SHUTDOWN_FLUSH_TIMEOUT):
-                await self._await_gone(key, association, writers)
+            async with asyncio.timeout(self.settings.shutdown_flush_timeout):
+                await self._await_gone(key, writers)
         except TimeoutError:
             for writer in writers:  # a slow reader never takes the unflushed bytes
                 if writer in self._inbound.get(key, ()):
                     writer.transport.abort()
-            if association is not None and association.writer is not None:
-                association.writer.transport.abort()
-            await self._await_gone(key, association, writers)
+            await self._await_gone(key, writers)
 
-    async def _await_gone(
-        self,
-        key: tuple[str, int],
-        association: _Association | None,
-        writers: list[asyncio.StreamWriter],
-    ) -> None:
-        if association is not None:
-            await asyncio.wait([association.task])  # not await: that would eat our cancellation
+    async def _await_gone(self, key: tuple[str, int], writers: list[asyncio.StreamWriter]) -> None:
         while any(w in self._inbound.get(key, ()) for w in writers):
             await asyncio.sleep(0.001)
+
+    def _handle_control(self, control: object) -> None:
+        from .control import ActorSystemTerminating, ActorSystemTerminatingAck, Quarantined
+        from .quarantined_event import ThisActorSystemQuarantinedEvent
+
+        match control:
+            case Quarantined(from_, to) if to == self.address:
+                _log.warning("Other node [%s#%s] quarantined this node.", from_.address, from_.uid)
+                # Don't quarantine the other system here, since that will result cluster member
+                # removal and can result in forming two separate clusters. The downing strategy
+                # acts on ThisActorSystemQuarantinedEvent instead.
+                self.system.event_stream.tell(
+                    EventStream.Publish(ThisActorSystemQuarantinedEvent(self.address, from_))
+                )
+            case Quarantined():
+                pass  # not interesting
+            case ActorSystemTerminating(from_):
+                self._termination_hint(from_)
+            case ActorSystemTerminatingAck(from_):
+                _log.debug("ActorSystemTerminatingAck from [%s]", from_)
+                self._flush_remaining.discard(from_)
+                if self._flushing and not self._flush_remaining:
+                    _log.debug("Flushing completed")
+                    self._flushed.set()
+            case _:
+                _log.debug("unknown control message %r", control)
 
     def _handle(self, frame: Json) -> None:
         if not isinstance(frame, dict):
             _log.debug("malformed frame %r", frame)
             return
         match frame.get("kind"):
-            case "hello":
-                self._hello(frame.get("address"))
             case "msg":
                 to, wire = frame.get("to"), frame.get("message")
                 message: object = wire  # the dead letter's message, if decoding fails
@@ -702,17 +752,6 @@ class Remoting:
                 return RemoteRef(path, self, uid)
         return self.system
 
-    def _hello(self, address: Json) -> None:
-        if not isinstance(address, dict):
-            return
-        host, port, uid = address.get("host"), address.get("port"), address.get("uid")
-        if not (isinstance(host, str) and isinstance(port, int) and isinstance(uid, int)):
-            return
-        previous = self._peers.get((host, port))
-        if previous is not None and previous != uid:
-            _log.info("peer %s:%s restarted (uid %s -> %s)", host, port, previous, uid)
-        self._peers[(host, port)] = uid
-
     # --- lifecycle ------------------------------------------------------------------------------
 
     def _track(self, task: asyncio.Task[Any] | None) -> None:
@@ -720,13 +759,71 @@ class Remoting:
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
-    async def close(self) -> None:
+    def _termination_hint(self, peer: UniqueAddress) -> None:
+        """Pekko's terminationHintReplier: acks, and once shutdown_flush_timeout has passed
+        quarantines the terminating peer as harmless."""
+        from .control import ActorSystemTerminatingAck
+
+        self.send_control(peer.address, ActorSystemTerminatingAck(self.address))
+
+        def quarantine() -> None:
+            self._termination_hints.discard(job)
+            if not self._closed:
+                self.quarantine(peer.address, peer.uid, "ActorSystem terminated", harmless=True)
+
+        job = self.system.scheduler.schedule_once(self.settings.shutdown_flush_timeout, quarantine)
+        self._termination_hints.add(job)
+
+    async def _flush_on_shutdown(self) -> None:
+        """Pekko's FlushOnShutdown: ActorSystemTerminating to every peer this node has an open,
+        handshaken and unquarantined connection to, then their acks, for at most
+        shutdown_flush_timeout. What was sent before it is through when they ack."""
+        from .control import ActorSystemTerminating
+
+        if not self._associations:
+            return
+        _log.debug(
+            "Flushing associations [%s]",
+            ", ".join(str(a) for a in self._associations),
+        )
+        for association in self._associations.values():
+            peer = association.state.unique_remote_address
+            if (
+                association.connected
+                and peer is not None
+                and not association.state.is_quarantined()
+            ):
+                association.send_control(ActorSystemTerminating(self.address))
+                self._flush_remaining.add(peer)
+        if not self._flush_remaining:
+            return
+        timeout = self.settings.shutdown_flush_timeout
+        try:
+            async with asyncio.timeout(timeout):
+                await self._flushed.wait()
+        except TimeoutError:
+            _log.debug(
+                "Flush of remote transport timed out after [%s s]. Remaining [%s] associations.",
+                timeout,
+                len(self._flush_remaining),
+            )
+
+    async def close(self, flush: bool = True) -> None:
+        """Close every connection, after Pekko's flush on shutdown unless `flush` is off, as
+        multi_node_spec's crash, a process exit, does."""
+        if flush and not self._flushing and not self._closed:
+            self._flushing = True
+            await self._flush_on_shutdown()
         self._closed = True
+        for job in self._termination_hints:
+            job.cancel()
+        self._termination_hints.clear()
+        if self._remove_quarantined is not None:
+            self._remove_quarantined.cancel()
+        for association in self._associations.values():
+            association.cancel_timers()
         if self._server is not None:
             self._server.close()
-        for association in list(self._associations.values()):
-            if association.writer is not None:
-                association.writer.close()
         for task in list(self._tasks):
             task.cancel()
         for task in list(self._tasks):

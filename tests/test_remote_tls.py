@@ -35,7 +35,7 @@ from ohra.remote import remoting
 from ohra.remote.remoting import pack
 from ohra.remote.tls import RotatingKeysSSLEngineProvider, _subject_names  # pyright: ignore[reportPrivateUsage]
 
-from .util import eventually, free_port
+from .util import FAST_REMOTE, eventually, free_port
 
 TLS = Path(__file__).parent / "tls"
 
@@ -182,6 +182,7 @@ def tls_node(
         name,
         address=("127.0.0.1", port),
         ssl=RotatingKeysSSLEngineProvider(str(cert_dir), ssl_context_cache_ttl=ttl),
+        remote=FAST_REMOTE,
     )
 
 
@@ -289,19 +290,24 @@ async def test_a_plain_tcp_peer_gets_no_hello():
 
 
 async def test_a_tls_node_sending_to_a_plain_node_dead_letters(caplog: pytest.LogCaptureFixture):
-    caplog.set_level(logging.WARNING, logger="ohra.remote")
+    caplog.set_level(logging.DEBUG, logger="ohra.remote")
     caplog.set_level(logging.DEBUG, logger="ohra.dead_letters")  # last: it sets the handler too
     log: list[str] = []
     async with (
-        ActorSystem(recorder(log), "p", address=("127.0.0.1", free_port())) as p,
-        ActorSystem(Behaviors.ignore, "q", address=("127.0.0.1", free_port())) as q,
+        ActorSystem(
+            recorder(log), "p", address=("127.0.0.1", free_port()), remote=FAST_REMOTE
+        ) as p,
+        ActorSystem(
+            Behaviors.ignore, "q", address=("127.0.0.1", free_port()), remote=FAST_REMOTE
+        ) as q,
         tls_node(Behaviors.ignore, "a", free_port(), TLS / "node-a") as a,
     ):
         a.resolve(p.path).tell(Hail("over tls"))
         await eventually(lambda: logged(caplog, "over tls"), timeout=3)
         q.resolve(p.path).tell(Hail("plain"))
         await eventually(lambda: log == ["plain"])
-        assert logged(caplog, f"TLS connection to 127.0.0.1:{p.address.port} failed")
+        # the plain node speaks only when spoken to: it closes on the TLS ClientHello
+        assert logged(caplog, f"cannot connect to 127.0.0.1:{p.address.port}")
 
 
 async def test_rebuild_the_ssl_context_using_new_keys(tmp_path: Path):
@@ -393,8 +399,7 @@ async def test_a_frozen_peer_does_not_hold_shutdown():
     def peer() -> None:
         context = raw_context(TLS / "node-b", server_side=False)
         with socket.create_connection(("127.0.0.1", port)) as raw:
-            with context.wrap_socket(raw) as tls:
-                tls.recv(1)  # handshake done and the hello arriving
+            with context.wrap_socket(raw):  # the TLS handshake done
                 frozen.set()
                 release.wait(10)  # then never read again, nor answer close_notify
 

@@ -52,7 +52,7 @@ from ohra.cluster.core import (
 from ohra.patterns import ask
 from ohra.ref import FunctionRef
 from ohra.cluster.gossip import Gossip, Member
-from ohra.remote import Address, UniqueAddress
+from ohra.remote import Address, RemoteSettings, UniqueAddress
 from ohra.remote.serialization import Json
 
 from ..util import eventually, free_port
@@ -90,6 +90,7 @@ def cluster_node(
     seeds: list[int],
     shutdown: CoordinatedShutdownSettings = FAST_SHUTDOWN,
     management: ManagementSettings | None = None,
+    remote: RemoteSettings | None = None,
     **settings: Any,
 ) -> ActorSystem[Any]:
     """A node whose guardian ignores messages; the cluster lives under /system. Management binds an
@@ -102,6 +103,7 @@ def cluster_node(
         cluster=ClusterSettings(seed_nodes=seed_nodes, **{**FAST, **settings}),
         shutdown=shutdown,
         management=management or ManagementSettings(hostname="127.0.0.1", port=0),
+        remote=remote,
     )
 
 
@@ -308,7 +310,12 @@ async def test_heartbeats_to_a_crashed_node_are_logged_not_published(
     DeadLetter subscriber until it is downed."""
     p1, p2 = free_port(), free_port()
     async with AsyncExitStack() as stack:
-        a, b = [await stack.enter_async_context(cluster_node("c", p, [p1])) for p in (p1, p2)]
+        # held heartbeats are dead letters once the handshake with the crashed node times out
+        quick = RemoteSettings(handshake_timeout=0.5, handshake_retry_interval=0.1)
+        a, b = [
+            await stack.enter_async_context(cluster_node("c", p, [p1], remote=quick))
+            for p in (p1, p2)
+        ]
         await eventually(lambda: all(all_up(n, 2) for n in (a, b)), timeout=5)
         dead: list[AllDeadLetters] = []
         a.event_stream.tell(EventStream.Subscribe(AllDeadLetters, FunctionRef("dl", dead.append)))

@@ -4,7 +4,18 @@ from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import contextmanager
 from logging.handlers import BufferingHandler
 
+from ohra.remote import RemoteSettings
 from ohra.testkit.multi_node_spec import free_port as free_port
+
+# RemoteSettings for many nodes in one process: Pekko's intervals, shortened
+FAST_REMOTE = RemoteSettings(
+    handshake_timeout=1.0,
+    handshake_retry_interval=0.05,
+    inject_handshake_interval=0.05,
+    stop_quarantined_after_idle=0.2,
+    remove_quarantined_association_after=0.5,
+    shutdown_flush_timeout=0.5,
+)
 
 
 async def eventually(cond: Callable[[], bool], timeout: float = 1.0) -> None:

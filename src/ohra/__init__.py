@@ -185,7 +185,16 @@ from .persistence import (
     Store,
 )
 from .ref import ActorRef
-from .remote import Address, RemoteRef, RotatingKeysSSLEngineProvider, UniqueAddress
+from .remote import (
+    Address,
+    GracefulShutdownQuarantinedEvent,
+    QuarantinedEvent,
+    RemoteRef,
+    RemoteSettings,
+    RotatingKeysSSLEngineProvider,
+    ThisActorSystemQuarantinedEvent,
+    UniqueAddress,
+)
 from .remote.serialization import Serialization, SerializationError, remotable
 from .result import Failure, Success, Try
 from .routers import PoolRouter, Routers
@@ -229,6 +238,7 @@ __all__ = [
     "ActorSystemTerminateReason",
     "AllDeadLetters",
     "Address",
+    "GracefulShutdownQuarantinedEvent",
     "AskTimeoutError",
     "Behavior",
     "Behaviors",
@@ -340,13 +350,16 @@ __all__ = [
     "Receptionist",
     "Register",
     "Registered",
+    "QuarantinedEvent",
     "RemoteRef",
+    "RemoteSettings",
     "Replyable",
     "Resolved",
     "ResolvedTarget",
     "RecoveryTimedOutError",
     "RevisionConflictError",
     "RotatingKeysSSLEngineProvider",
+    "ThisActorSystemQuarantinedEvent",
     "Routers",
     "QueueOfferResult",
     "RunnableGraph",

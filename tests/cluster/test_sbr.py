@@ -27,6 +27,7 @@ from ohra.cluster.sbr import (
     DownIndirectlyConnected,
     DowningStrategy,
     DownReachable,
+    DownSelfQuarantinedByRemote,
     DownUnreachable,
     KeepMajority,
     KeepOldest,
@@ -658,3 +659,12 @@ def test_an_empty_role_means_no_role():
     assert KeepMajority(role="").role is None
     assert StaticQuorum(1, role="").role is None
     assert KeepOldest(role="").role is None
+
+
+def test_down_self_quarantined_by_remote_downs_only_self():
+    """DowningStrategy's DownSelfQuarantinedByRemote: self, if it is downable."""
+    assert strategy(KeepMajority(), {A, B, C}).nodes_to_down(DownSelfQuarantinedByRemote()) == (
+        nodes(A)
+    )
+    not_downable = strategy(KeepMajority(), {downed(A), B, C})
+    assert not_downable.nodes_to_down(DownSelfQuarantinedByRemote()) == frozenset()

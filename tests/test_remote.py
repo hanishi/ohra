@@ -279,7 +279,10 @@ async def test_unregistered_message_raises_at_tell():
 async def test_unreachable_node_dead_letters_without_blocking(caplog: pytest.LogCaptureFixture):
     caplog.set_level(logging.DEBUG, logger="ohra.dead_letters")
     closed = free_port()
-    async with node(Behaviors.ignore, "b", free_port()) as b:
+    quick = RemoteSettings(handshake_timeout=0.5, handshake_retry_interval=0.05)
+    async with ActorSystem(
+        Behaviors.ignore, "b", address=("127.0.0.1", free_port()), remote=quick
+    ) as b:
         ref = b.resolve(f"ohra://a@127.0.0.1:{closed}/user")
         ref.tell(Greet("nobody home", b.ignore_ref))  # returns at once
         await eventually(
@@ -288,7 +291,7 @@ async def test_unreachable_node_dead_letters_without_blocking(caplog: pytest.Log
 
 
 async def test_peer_restart_is_detected(caplog: pytest.LogCaptureFixture):
-    caplog.set_level(logging.INFO, logger="ohra.remote")
+    caplog.set_level(logging.DEBUG, logger="ohra.remote")
     log1: list[str] = []
     log2: list[str] = []
     port_a = free_port()
@@ -298,14 +301,16 @@ async def test_peer_restart_is_detected(caplog: pytest.LogCaptureFixture):
             b.resolve(path).tell(Greet("one", b.ignore_ref))
             await eventually(lambda: log1 == ["one"])
         remoting = b.remoting
-        assert remoting is not None
+        assert remoting is not None and a.address is not None
+        association = remoting.association(a.address.address)
         # b has seen the old connection close, so "two" cannot go out on it
-        await eventually(lambda: not remoting._associations)  # pyright: ignore[reportPrivateUsage]
+        await eventually(lambda: not association.connected)
         async with node(greeter(log2), "a", port_a):  # the same address, a new uid
             await eventually(lambda: _port_open(port_a))
             b.resolve(path).tell(Greet("two", b.ignore_ref))
             await eventually(lambda: log2 == ["two"], timeout=3)
-    assert any("restarted" in r.getMessage() for r in caplog.records)
+            await eventually(lambda: association.state.incarnation == 2)
+    assert any("Incarnation 2 of association to" in r.getMessage() for r in caplog.records)
 
 
 def _port_open(port: int) -> bool:
@@ -491,11 +496,13 @@ async def test_tell_after_close_is_a_dead_letter(caplog: pytest.LogCaptureFixtur
 from collections.abc import AsyncGenerator  # noqa: E402
 from contextlib import asynccontextmanager  # noqa: E402
 
-from typing import Any  # noqa: E402
+from typing import Any, cast  # noqa: E402
 
 from ohra import DeadLetter, EventStream  # noqa: E402
-from ohra.remote import remoting as remoting_module  # noqa: E402
-from ohra.remote.remoting import MAX_FRAME  # noqa: E402
+from ohra.remote import RemoteSettings  # noqa: E402
+from ohra.remote import Serialization, UniqueAddress  # noqa: E402
+from ohra.remote.control import HandshakeReq, HandshakeRsp  # noqa: E402
+from ohra.remote.remoting import MAX_FRAME, pack, read_frame  # noqa: E402
 
 import base64  # noqa: E402
 import os  # noqa: E402
@@ -511,9 +518,17 @@ async def stalled_peer() -> AsyncGenerator[tuple[int, list[asyncio.StreamWriter]
     port = free_port()
     accepted: list[asyncio.StreamWriter] = []
     release = asyncio.Event()
+    me = UniqueAddress("127.0.0.1", port, 1, "b")
 
-    async def never_read(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def never_read(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         accepted.append(writer)
+        # answer the sender's handshake, over a connection of its own, then read no more
+        req = Serialization.decode(cast(Any, await read_frame(reader))["message"], str)
+        assert isinstance(req, HandshakeReq)
+        _, back = await asyncio.open_connection(req.from_.host, req.from_.port)
+        accepted.append(back)
+        for msg in (HandshakeReq(me, req.from_.address), HandshakeRsp(me)):
+            back.write(pack({"kind": "ctl", "message": Serialization.encode(msg, str)}))
         await release.wait()
 
     server = await asyncio.start_server(never_read, "127.0.0.1", port)
@@ -530,19 +545,21 @@ def writers(system: ActorSystem[Any]) -> list[asyncio.StreamWriter]:
     remoting = system.remoting
     assert remoting is not None
     associations = remoting._associations.values()  # pyright: ignore[reportPrivateUsage]
-    return [a.writer for a in associations if a.writer is not None]
+    return [w for a in associations if (w := a._writer) is not None]  # pyright: ignore[reportPrivateUsage]
 
 
 def unsent(system: ActorSystem[Any]) -> int:
     return sum(w.transport.get_write_buffer_size() for w in writers(system))
 
 
-async def test_terminate_does_not_wait_for_a_peer_that_stopped_reading(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setattr(remoting_module, "SHUTDOWN_FLUSH_TIMEOUT", 0.05)
+async def test_terminate_does_not_wait_for_a_peer_that_stopped_reading():
     async with stalled_peer() as (port, accepted):
-        async with node(Behaviors.ignore, "a", free_port()) as a:
+        async with ActorSystem(
+            Behaviors.ignore,
+            "a",
+            address=("127.0.0.1", free_port()),
+            remote=RemoteSettings(shutdown_flush_timeout=0.05),
+        ) as a:
             remote = a.resolve(f"ohra://b@127.0.0.1:{port}/user")
             for _ in range(8):  # more than the socket buffers take
                 remote.tell(Greeted(MIB_ON_THE_WIRE))
@@ -555,10 +572,7 @@ async def test_terminate_does_not_wait_for_a_peer_that_stopped_reading(
                     w.transport.abort()  # a close stuck on the peer can finish now
 
 
-async def test_tells_to_a_peer_that_stopped_reading_are_dead_letters_past_the_bound(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setattr(remoting_module, "SHUTDOWN_FLUSH_TIMEOUT", 0.05)
+async def test_tells_to_a_peer_that_stopped_reading_are_dead_letters_past_the_bound():
     dead: list[DeadLetter] = []
 
     @Behaviors.setup
@@ -574,7 +588,12 @@ async def test_tells_to_a_peer_that_stopped_reading_are_dead_letters_past_the_bo
 
     async with (
         stalled_peer() as (port, _),
-        ActorSystem(recorder, "a", address=("127.0.0.1", free_port())) as a,
+        ActorSystem(
+            recorder,
+            "a",
+            address=("127.0.0.1", free_port()),
+            remote=RemoteSettings(shutdown_flush_timeout=0.05),
+        ) as a,
     ):
         remote = a.resolve(f"ohra://b@127.0.0.1:{port}/user")
         remote.tell(Greeted("first"))
@@ -784,7 +803,10 @@ async def test_a_dead_letter_for_an_unreachable_node_names_the_ref_with_its_uid(
     from ohra.eventstream import DeadLetter, EventStream
 
     closed = free_port()
-    async with node(Behaviors.ignore, "b", free_port()) as b:
+    quick = RemoteSettings(handshake_timeout=0.3, handshake_retry_interval=0.05)
+    async with ActorSystem(
+        Behaviors.ignore, "b", address=("127.0.0.1", free_port()), remote=quick
+    ) as b:
         assert b.remoting is not None
         dead: list[DeadLetter] = []
         b.event_stream.tell(EventStream.Subscribe(DeadLetter, FunctionRef("dl", dead.append)))

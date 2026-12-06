@@ -30,7 +30,7 @@
 | durable state stores (JDBC, R2DBC) | `InMemoryStore`, `SqliteStore(path, codec=...)`, `ohra.ext.postgres.PostgresStore(dsn, table=..., codec=...)` |
 | `pekko.remote.artery.canonical.hostname / port` | `ActorSystem(..., address=(host, port))`; paths read `ohra://name@host:port/user/...` |
 | `ActorRefResolver.resolveActorRef(path)` | `system.resolve(path)`: a local ref, or a `RemoteRef` for another node |
-| `pekko.remote.artery.advanced.handshake-timeout`, `handshake-retry-interval`, `inject-handshake-interval`, `stop-quarantined-after-idle`, `remove-quarantined-association-after`, `shutdown-flush-timeout`, `propagate-harmless-quarantine-events` | `ActorSystem(..., remote=RemoteSettings(handshake_timeout=..., ...))`, in seconds |
+| `pekko.remote.artery.advanced.handshake-timeout`, `handshake-retry-interval`, `inject-handshake-interval`, `stop-quarantined-after-idle`, `remove-quarantined-association-after`, `shutdown-flush-timeout`, `propagate-harmless-quarantine-events`, `system-message-buffer-size`, `system-message-resend-interval`, `give-up-system-message-after` | `ActorSystem(..., remote=RemoteSettings(handshake_timeout=..., ...))`, in seconds |
 | `QuarantinedEvent`, `GracefulShutdownQuarantinedEvent`, `ThisActorSystemQuarantinedEvent` | the same names, on `system.event_stream` |
 | `ArteryTransport.quarantine(address, uid, reason, harmless)` | `system.remoting.quarantine(address, uid, reason, harmless=False)` |
 | serialization bindings and manifests | `@remotable` on a frozen dataclass; self-describing JSON with `$type` and `$ref` |

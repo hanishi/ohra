@@ -25,6 +25,8 @@ def test_defaults_are_pekkos():
     )
     assert (s.stop_quarantined_after_idle, s.remove_quarantined_association_after) == (3, 3600)
     assert s.shutdown_flush_timeout == 1 and s.propagate_harmless_quarantine_events is False
+    assert (s.system_message_buffer_size, s.system_message_resend_interval) == (20000, 1)
+    assert s.give_up_system_message_after == 21600
 
 
 @pytest.mark.parametrize(
@@ -36,6 +38,9 @@ def test_defaults_are_pekkos():
         "stop_quarantined_after_idle",
         "remove_quarantined_association_after",
         "shutdown_flush_timeout",
+        "system_message_buffer_size",
+        "system_message_resend_interval",
+        "give_up_system_message_after",
     ],
 )
 def test_a_duration_must_be_positive(field: str):

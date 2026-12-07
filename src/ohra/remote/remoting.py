@@ -5,8 +5,8 @@
         greeter.tell(Greet("pekko", reply_to))        # Greet is @remotable
 
 Modelled on Apache Pekko's Artery, with its handshake, quarantine and acked system-message
-delivery, and narrowed: no membership, no remote watch. A node has a UniqueAddress (host, port,
-and a uid per incarnation). Frames are length-prefixed JSON, gzipped over 32 KiB.
+delivery, and Pekko's remote watch; membership is the cluster's. A node has a UniqueAddress
+(host, port, and a uid per incarnation). Frames are length-prefixed JSON, gzipped over 32 KiB.
 A message for a path nobody owns is a dead letter on the receiving node.
 """
 
@@ -48,7 +48,9 @@ TLS_SHUTDOWN_TIMEOUT = 1.0
 TLS_HANDSHAKE_TIMEOUT = 5.0
 
 if TYPE_CHECKING:
+    from ..behavior import Behavior
     from ..cell import ActorCell
+    from ..cluster.core import Cluster
     from ..scheduler import Cancellable
     from ..system import ActorSystem
     from .association import Association
@@ -545,16 +547,28 @@ class Remoting:
         """Pekko's ``remoteAddresses``: the addresses with an association."""
         return frozenset(self._associations)
 
-    def start_remote_watcher(self, system_root: ActorCell[Any], has_cluster: bool) -> None:
-        """Pekko's ``createOrNone(createRemoteWatcher)``: ``/system/remote-watcher`` runs when
-        ``use_unsafe_remote_features_outside_cluster`` is on (the cluster's own watcher is not
-        ported yet), after ``warnIfUseUnsafeWithoutCluster``'s log line on a system without a
-        cluster."""
+    def start_remote_watcher(self, system_root: ActorCell[Any], cluster: Cluster | None) -> None:
+        """Pekko's ``createOrNone(createRemoteWatcher)``: a cluster node runs the cluster's
+        remote watcher at ``/system/remote-watcher``, as ``ClusterActorRefProvider`` chooses; any
+        other system logs ``warnIfUseUnsafeWithoutCluster``'s line and runs ``RemoteWatcher``
+        only when ``use_unsafe_remote_features_outside_cluster`` is on."""
         from .remote_watcher import remote_watcher, watch_failure_detector
 
-        unsafe = self.settings.use_unsafe_remote_features_outside_cluster
-        if not has_cluster:
-            if unsafe:
+        s = self.settings.watch_failure_detector
+        scheduler = self.system.scheduler
+        intervals = (s.heartbeat_interval, s.unreachable_nodes_reaper_interval)
+        behavior: Behavior[Any]
+        if cluster is not None:
+            from ..cluster.remote_watcher import cluster_remote_watcher
+
+            behavior = cluster_remote_watcher(
+                watch_failure_detector(s, lambda: scheduler.current_time),
+                *intervals,
+                s.expected_response_after,
+                cluster,
+            )
+        else:
+            if self.settings.use_unsafe_remote_features_outside_cluster:
                 _log.info(
                     "Cluster not in use - enabling unsafe features anyway because "
                     "'use_unsafe_remote_features_outside_cluster' has been enabled."
@@ -564,23 +578,19 @@ class Remoting:
                     "Cluster not in use - Using the cluster is recommended if you need remote "
                     "watch."
                 )
-        if not unsafe:
-            return
-        s = self.settings.watch_failure_detector
-        scheduler = self.system.scheduler
-        behavior = remote_watcher(
-            watch_failure_detector(s, lambda: scheduler.current_time),
-            s.heartbeat_interval,
-            s.unreachable_nodes_reaper_interval,
-            s.expected_response_after,
-        )
+                return
+            behavior = remote_watcher(
+                watch_failure_detector(s, lambda: scheduler.current_time),
+                *intervals,
+                s.expected_response_after,
+            )
         self.remote_watcher = system_root.spawn_child(behavior, "remote-watcher", None).ref
 
     def warn_if_unsafe_deathwatch_without_cluster(
         self, watchee: ActorRef[Any], watcher: ActorRef[Any], action: str
     ) -> None:
-        """Pekko's ``warnIfUnsafeDeathwatchWithoutCluster``: a remote watch dropped because no
-        remote watcher runs."""
+        """Pekko's ``warnIfUnsafeDeathwatchWithoutCluster``: a remote watch dropped, because no
+        remote watcher runs or the one that runs does not watch that node."""
         _log.warning("Dropped remote %s: disabled for [%s -> %s]", action, watcher, watchee)
 
     def complete_handshake(self, peer: UniqueAddress) -> None:

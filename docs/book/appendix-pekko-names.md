@@ -33,6 +33,10 @@
 | `pekko.remote.artery.advanced.handshake-timeout`, `handshake-retry-interval`, `inject-handshake-interval`, `stop-quarantined-after-idle`, `remove-quarantined-association-after`, `shutdown-flush-timeout`, `propagate-harmless-quarantine-events`, `system-message-buffer-size`, `system-message-resend-interval`, `give-up-system-message-after` | `ActorSystem(..., remote=RemoteSettings(handshake_timeout=..., ...))`, in seconds |
 | `QuarantinedEvent`, `GracefulShutdownQuarantinedEvent`, `ThisActorSystemQuarantinedEvent` | the same names, on `system.event_stream` |
 | `ArteryTransport.quarantine(address, uid, reason, harmless)` | `system.remoting.quarantine(address, uid, reason, harmless=False)` |
+| `pekko.remote.use-unsafe-remote-features-outside-cluster` | `RemoteSettings(use_unsafe_remote_features_outside_cluster=True)` |
+| `pekko.remote.watch-failure-detector.heartbeat-interval`, `threshold`, `max-sample-size`, `min-std-deviation`, `acceptable-heartbeat-pause`, `unreachable-nodes-reaper-interval`, `expected-response-after` | `RemoteSettings(watch_failure_detector=WatchFailureDetectorSettings(heartbeat_interval=..., ...))`, in seconds |
+| `RemoteWatcher`, `WatchRemote`, `UnwatchRemote`, `ArteryHeartbeat`, `ArteryHeartbeatRsp` | the same names in `ohra.remote.remote_watcher`, internal; the actor is `remote_watcher(...)` at `/system/remote-watcher` |
+| `AddressTerminatedTopic` | `system.address_terminated_topic`, internal |
 | serialization bindings and manifests | `@remotable` on a frozen dataclass; self-describing JSON with `$type` and `$ref` |
 | `pekko.cluster.seed-nodes` and the other `pekko.cluster.*` settings | `ActorSystem(..., cluster=ClusterSettings(seed_nodes=(Address(name, host, port), ...), ...))`; the failure detector settings are `ClusterSettings` fields in seconds |
 | `pekko.cluster.roles`, `pekko.cluster.role.<name>.min-nr-of-members` | `ClusterSettings(roles=frozenset({...}), min_nr_of_members_of_role={...})` |

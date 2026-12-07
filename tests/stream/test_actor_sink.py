@@ -4,12 +4,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
-from ohra import ActorRef
+import pytest
+
+from ohra import ActorRef, ActorSystem, Behaviors, remotable
 from ohra.stream import DONE, AbruptStageTerminationError, ActorSink, Keep, Source
 from ohra.testkit import ActorTestKit, TestProbe
+from tests.util import FAST_REMOTE, eventually, free_port, remote_target
 
 
 async def test_actor_sink_sends_elements_then_complete():
@@ -75,6 +79,64 @@ async def test_actor_sink_cancels_upstream_when_its_target_stops():
         probe.stop()
         assert await asyncio.wait_for(done, 1) is DONE
         assert log == ["closed"]
+
+
+@remotable
+@dataclass(frozen=True)
+class SinkDone:
+    pass
+
+
+async def test_actor_sink_to_a_remote_ref_completes_when_it_stops():
+    suspended = asyncio.Event()
+
+    async def never() -> AsyncGenerator[int, None]:
+        suspended.set()
+        await asyncio.Event().wait()  # never set: suspended mid-pull
+        yield 0
+
+    async with remote_target(Behaviors.ignore) as (a, target, stop):
+        sink = ActorSink.actor_ref(target, SinkDone(), lambda e: e)
+        done = Source.from_async_iterable(never).watch_termination(Keep.right).to(sink).run(a)
+        await suspended.wait()
+        stop()
+        assert await asyncio.wait_for(done, 3) is DONE
+
+
+async def test_actor_sink_to_a_remote_ref_without_remote_watch_logs_no_warning(
+    caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.WARNING)
+    async with (
+        ActorSystem(
+            Behaviors.ignore, "a", address=("127.0.0.1", free_port()), remote=FAST_REMOTE
+        ) as a,
+        ActorSystem(
+            Behaviors.ignore, "b", address=("127.0.0.1", free_port()), remote=FAST_REMOTE
+        ) as b,
+    ):
+        sink = ActorSink.actor_ref(a.resolve(b.path), SinkDone(), lambda e: e)
+        assert await Source.single(1).watch_termination(Keep.right).to(sink).run(a) is DONE
+    assert "Dropped remote Watch" not in caplog.text
+
+
+async def test_unwatching_a_remote_ref_with_its_terminated_queued_leaves_no_dead_letter(
+    caplog: pytest.LogCaptureFixture,
+):
+    from ohra.cell import _DeathNotify  # pyright: ignore[reportPrivateUsage]
+    from ohra.stream.ops import watch_ref
+
+    async with remote_target(Behaviors.ignore) as (a, target, _):
+        root = a._system_root  # pyright: ignore[reportPrivateUsage]
+        before = set(root.children.values())
+        unwatch = watch_ref(target, lambda: None)
+        (child,) = set(root.children.values()) - before
+        await eventually(lambda: target in child.watching)
+        with caplog.at_level("DEBUG", logger="ohra.dead_letters"):
+            child.send_sys(_DeathNotify(target, None, None))  # its Terminated, not yet handled
+            unwatch()
+            await child.done
+        assert not [r for r in caplog.records if r.name == "ohra.dead_letters"]
 
 
 @dataclass(frozen=True)

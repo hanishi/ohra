@@ -8,7 +8,7 @@ from .quarantined_event import (
 )
 from .remoting import Address, RemoteRef, Remoting, UniqueAddress, resolve_local, unique_address
 from .serialization import Json, Serialization, SerializationError, remotable
-from .settings import RemoteSettings
+from .settings import RemoteSettings, WatchFailureDetectorSettings
 from .throttler import Direction
 from .tls import RotatingKeysSSLEngineProvider
 
@@ -26,6 +26,7 @@ __all__ = [
     "SerializationError",
     "ThisActorSystemQuarantinedEvent",
     "UniqueAddress",
+    "WatchFailureDetectorSettings",
     "remotable",
     "resolve_local",
     "unique_address",

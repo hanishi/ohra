@@ -8,9 +8,10 @@ from dataclasses import dataclass
 
 import pytest
 
-from ohra import ActorRef, AskTimeoutError, Behavior, Behaviors
+from ohra import ActorRef, AskTimeoutError, Behavior, Behaviors, remotable
 from ohra.stream import ActorFlow, Sink, Source, WatchedActorTerminatedError
 from ohra.testkit import ActorTestKit, ManualTime, TestProbe
+from tests.util import remote_target
 
 
 @dataclass(frozen=True)
@@ -76,3 +77,27 @@ async def test_actor_flow_ask_fails_when_target_terminates_with_asks_in_flight()
         probe.stop()
         with pytest.raises(WatchedActorTerminatedError):
             await asyncio.wait_for(done, 1)
+
+
+@remotable
+@dataclass(frozen=True)
+class RemoteAsking:
+    s: str
+    reply_to: ActorRef[str]
+
+
+async def test_actor_flow_ask_to_a_remote_ref_fails_when_it_stops():
+    suspended = asyncio.Event()
+
+    async def never() -> AsyncGenerator[str, None]:
+        suspended.set()
+        await asyncio.Event().wait()  # never set: Pekko's Source.maybe
+        yield ""
+
+    async with remote_target(Behaviors.ignore) as (a, target, stop):
+        ask = ActorFlow.ask(target, RemoteAsking, timeout=30.0)
+        done = Source.from_async_iterable(never).via(ask).run_with(Sink.ignore(), a)
+        await suspended.wait()
+        stop()
+        with pytest.raises(WatchedActorTerminatedError, match=r"Actor watched by \[ask\(\)\]"):
+            await asyncio.wait_for(done, 3)

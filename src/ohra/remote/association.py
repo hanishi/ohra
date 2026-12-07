@@ -29,6 +29,7 @@ from .remoting import (
     RemoteRef,
     UniqueAddress,
 )
+from .system_message_delivery import SystemMessageDelivery
 from .throttler import Direction
 
 if TYPE_CHECKING:
@@ -88,8 +89,9 @@ class _HandshakeTimeoutError(Exception):
     pass
 
 
-# (path, uid, message, frame): path and uid name the dead letter's recipient
-type _Held = tuple[str, int, object, bytes]
+# (path, uid, message, frame, wire): path and uid name the dead letter's recipient; a system
+# message has no frame yet, its delivery numbers it from its JSON text, else wire is None
+type _Held = tuple[str, int, object, bytes, str | None]
 
 
 class Association:
@@ -105,10 +107,14 @@ class Association:
         self._task: asyncio.Task[None] | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._ended = asyncio.Event()  # set when the current connection is gone
+        # this connection's handshake answered: until then a reconnect does not write system
+        # messages, which a restarted peer's fresh acker would take for its own
+        self._confirmed = False
         self._last_req = float("-inf")
         self._pacer: asyncio.Task[None] | None = None
         self._throttled: asyncio.Queue[bytes] = asyncio.Queue()
         self._stop_quarantined_timer: Cancellable | None = None
+        self.system_delivery = SystemMessageDelivery(self)
 
     @property
     def connected(self) -> bool:
@@ -144,7 +150,37 @@ class Association:
                 "Quarantine piercing attempt with message [%s] to [%s]", type(msg).__name__, path
             )
             self._setup_stop_quarantined_timer()
-        self._send((path, uid, msg, frame))
+        self._send((path, uid, msg, frame, None))
+
+    def send_system(self, path: str, uid: int, msg: object, wire: str) -> None:
+        """A system message: dead letter to a quarantined uid; held with the frames until the
+        peer's uid is known, then the delivery's to number and resend until acked."""
+        if self.state.is_quarantined():
+            _log.debug(
+                "Dropping message [%s] to [%s] due to quarantined system [%s]",
+                type(msg).__name__,
+                path,
+                self.remote_address,
+            )
+            self.remoting.system.dead_letter(msg, RemoteRef(path, self.remoting, uid))
+        elif self.state.unique_remote_address is None or self._held:
+            # behind what is held, so it keeps its place in the order
+            self._hold((path, uid, msg, b"", wire))
+        else:
+            self.system_delivery.send(path, uid, msg, wire)
+
+    def write_system(self, frame: bytes) -> bool:
+        """Writes a system message's frame if the connection is ready and its handshake was
+        answered; else makes sure one is being opened and returns False."""
+        if (
+            self._writer is not None
+            and self.state.unique_remote_address is not None
+            and self._confirmed
+        ):
+            self._write(frame)
+            return True
+        self._ensure_task()
+        return False
 
     def send_control(self, msg: object) -> None:
         """Association.sendControl: control messages go out to a quarantined peer too."""
@@ -155,19 +191,26 @@ class Association:
                 self.remote_address,
             )
             self._setup_stop_quarantined_timer()
-        self._send((self.remote_address.root, 0, msg, self.remoting.ctl_frame(msg)))
+        self._send((self.remote_address.root, 0, msg, self.remoting.ctl_frame(msg), None))
 
     def _send(self, held: _Held) -> None:
         if self._writer is not None and self.state.unique_remote_address is not None:
             self._write(held[3])
-        elif len(self._held) < QUEUE_BOUND:
+        else:
+            self._hold(held)
+
+    def _hold(self, held: _Held) -> None:
+        if len(self._held) < QUEUE_BOUND:
             self._held.append(held)
             self._settled.clear()
-            if self._task is None:
-                self._task = asyncio.get_running_loop().create_task(self._run())
-                self.remoting._track(self._task)  # pyright: ignore[reportPrivateUsage]
+            self._ensure_task()
         else:
             self._dead_letter(held)
+
+    def _ensure_task(self) -> None:
+        if self._task is None:
+            self._task = asyncio.get_running_loop().create_task(self._run())
+            self.remoting._track(self._task)  # pyright: ignore[reportPrivateUsage]
 
     def _write(self, frame: bytes) -> None:
         """OutboundHandshake's onPush: a HandshakeReq first once inject_handshake_interval has
@@ -211,8 +254,12 @@ class Association:
         held = list(self._held)
         self._held.clear()
         self._settled.set()
-        for item in held:
-            self._write(item[3])
+        for path, uid, msg, frame, wire in held:
+            if wire is None:
+                self._write(frame)
+            else:
+                self.system_delivery.send(path, uid, msg, wire)
+        self.system_delivery.try_resend()
 
     async def drain(self) -> None:
         """Waits until nothing is held, then for the connection's buffer."""
@@ -225,7 +272,7 @@ class Association:
                 pass
 
     def _dead_letter(self, held: _Held) -> None:
-        path, uid, msg, _ = held
+        path, uid, msg, _, _ = held
         self.remoting.system.dead_letter(msg, RemoteRef(path, self.remoting, uid))
 
     def _dead_letter_held(self) -> None:
@@ -248,8 +295,8 @@ class Association:
         current = self.state
         old = current.unique_remote_address
         if old == peer:
-            return
-        if old is None:
+            pass
+        elif old is None:
             current.unique_remote_address = peer
         else:
             self.state = current.new_incarnation(peer, self._now)
@@ -262,6 +309,7 @@ class Association:
                 old.uid,
             )
         if self._writer is not None:
+            self._confirmed = True
             self._flush()
 
     # --- quarantine ----------------------------------------------------------------------------
@@ -295,6 +343,7 @@ class Association:
                 peer.uid,
                 reason,
             )
+            self.system_delivery.clear_system_message_delivery(current.incarnation - 1)
             return
         if current.is_quarantined(uid):
             return
@@ -321,6 +370,8 @@ class Association:
             )
             event = QuarantinedEvent(peer)
         self.remoting.system.event_stream.tell(EventStream.Publish(event))
+        # end delivery of system messages to that incarnation after this point
+        self.system_delivery.clear_system_message_delivery(current.incarnation)
         if not harmless:
             # try to tell the other system that we have quarantined it
             self.send_control(Quarantined(self.remoting.address, peer))
@@ -360,7 +411,8 @@ class Association:
 
     async def _run(self) -> None:
         """Opens the connection and handshakes, retrying within handshake_timeout while frames
-        are held; ends when the connection ends with nothing held."""
+        are held or system messages wait to be resent; ends when the connection ends with
+        neither."""
         settings = self.remoting.settings
         loop = asyncio.get_running_loop()
         deadline = loop.time() + settings.handshake_timeout
@@ -368,7 +420,7 @@ class Association:
             while True:
                 connection = await self._connect(deadline)
                 await self._handshake_then_read(*connection, deadline)
-                if not self._held:
+                if not self._held and not self.system_delivery.resending:
                     return
                 if self.state.unique_remote_address is not None:
                     # a handshaken connection ended: the next handshake gets its own timeout
@@ -383,6 +435,17 @@ class Association:
                 self.remote_address,
                 settings.handshake_timeout * 1000,
             )
+            # sendQueuePostStop: held system messages are dead letters, and they may not all
+            # have been delivered
+            count = sum(1 for item in self._held if item[4] is not None)
+            self._dead_letter_held()
+            if count:
+                peer = self.state.unique_remote_address
+                self.quarantine(
+                    f"SendQueue stopped with [{count}] pending system messages.",
+                    None if peer is None else peer.uid,
+                    False,
+                )
         finally:
             self._task = None
             self._dead_letter_held()
@@ -430,6 +493,7 @@ class Association:
         loop = asyncio.get_running_loop()
         retry = self.remoting.settings.handshake_retry_interval
         self._writer = writer
+        self._confirmed = False
         self._ended = ended = asyncio.Event()
         self._throttled = asyncio.Queue()
         try:

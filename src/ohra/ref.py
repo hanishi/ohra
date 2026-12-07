@@ -11,7 +11,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from .cell import ActorCell
+    from .cell import ActorCell, Watcher
 
 _dead_letters = logging.getLogger("ohra.dead_letters")
 
@@ -103,29 +103,29 @@ class PromiseRef[T](ActorRef[T]):
     def __init__(self, future: asyncio.Future[T], path: str) -> None:
         self._future = future
         self._path = path
-        self._watchers: set[ActorCell[Any]] = set()
+        self._watchers: set[Watcher] = set()
 
     @property
     def ended(self) -> bool:
         return self._future.done()
 
-    def add_watcher(self, watcher: ActorCell[Any]) -> None:
+    def add_watcher(self, watcher: Watcher) -> None:
         # only a watched ask holds its ref from the future: remoting's temp table is weak
         if not self._watchers:
             self._future.add_done_callback(self._ended)
         self._watchers.add(watcher)
 
-    def remove_watcher(self, watcher: ActorCell[Any]) -> None:
+    def remove_watcher(self, watcher: Watcher) -> None:
         self._watchers.discard(watcher)
         if not self._watchers:
             self._future.remove_done_callback(self._ended)
 
     def _ended(self, _future: asyncio.Future[T]) -> None:
-        from .cell import death_notification  # cell imports this module
+        from .cell import death_notification, notify_watcher  # cell imports this module
 
         watchers, self._watchers = self._watchers, set()
         for watcher in watchers:
-            watcher.send_sys(death_notification(self))
+            notify_watcher(watcher, death_notification(self))
 
     @property
     def path(self) -> str:

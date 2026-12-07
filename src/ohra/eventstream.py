@@ -14,8 +14,36 @@ from .behavior import Behavior, Behaviors
 from .signals import Signal, Terminated
 
 if TYPE_CHECKING:
+    from .cell import ActorCell
     from .context import ActorContext
     from .ref import ActorRef
+    from .remote.remoting import Address
+
+
+@dataclass(frozen=True, slots=True)
+class AddressTerminated:
+    """Pekko's ``AddressTerminated``: the node at ``address`` was judged dead. Internal: the
+    cells that watch, or are watched by, an actor there get it as a system message."""
+
+    address: Address
+
+
+class AddressTerminatedTopic:
+    """Pekko's ``AddressTerminatedTopic``, reached as ``system.address_terminated_topic``: the
+    cells with a remote watch or watcher subscribe while they have one. Internal."""
+
+    def __init__(self) -> None:
+        self._subscribers: set[ActorCell[Any]] = set()
+
+    def subscribe(self, subscriber: ActorCell[Any]) -> None:
+        self._subscribers.add(subscriber)
+
+    def unsubscribe(self, subscriber: ActorCell[Any]) -> None:
+        self._subscribers.discard(subscriber)
+
+    def publish(self, address: Address) -> None:
+        for subscriber in list(self._subscribers):
+            subscriber.send_sys(AddressTerminated(address))
 
 
 class AllDeadLetters:

@@ -66,7 +66,7 @@ Remoting only connects processes. Knowing which processes are there, and noticin
 > - `ActorSystem(..., address=(host, port))` replaces `pekko.remote.artery.canonical.hostname` and `port`, and `system.resolve(path)` is `ActorRefResolver.resolveActorRef`.
 > - `@remotable` on a frozen dataclass replaces serializer bindings: the encoding is JSON, and the manifest is the class name.
 > - The transport is Artery narrowed to TCP with JSON frames, so ohra nodes talk only to ohra nodes. A message that cannot be serialized raises at `tell`, where Pekko logs and drops it.
-> - Every connection opens with Artery's handshake, and a node judged dead is quarantined, as in Artery. There is no remote `watch` at this layer. [Appendix B](appendix-deviations.md) has the details.
+> - Every connection opens with Artery's handshake, and a node judged dead is quarantined, as in Artery. Remote `watch` is Pekko's remote watcher, behind the same flag as in Pekko. [Appendix B](appendix-deviations.md) has the details.
 
 ## How it works
 
@@ -78,7 +78,7 @@ Give a system `address=(host, port)` and its actor paths become `ohra://name@hos
 - **Failure.** `tell` never blocks and never raises for network reasons. A connection that cannot be opened, or a handshake that goes unanswered, is retried every `handshake_retry_interval` for up to `handshake_timeout` (20 s); after that the waiting messages are dead letters, and the next send starts again. A message that cannot be serialized raises at the sender, before anything touches the network.
 - **A peer that stops reading.** A frozen process or a half-open connection leaves what is sent to it in the sender's buffer. Once more than 16 MiB are unsent, a `tell` to that peer is a dead letter, and `offer` waits for room instead. Closing a connection, on `terminate()` too, waits at most a second for the unsent bytes, Pekko's `shutdown-flush-timeout`, and then drops the connection, so a frozen peer cannot hold up shutdown.
 
-Remoting alone has no membership and no remote death watch. Those belong to the cluster, which builds them out of heartbeats over these same connections.
+Remoting alone has no membership. That belongs to the cluster, which builds it out of heartbeats over these same connections.
 
 ### Using it
 
@@ -107,7 +107,7 @@ async def client() -> None:
         print(await ask(greeter, lambda r: Greet("pekko", r), timeout=3))
 ```
 
-A `tell` to a node that is down never blocks or raises; once the handshake times out the message is a dead letter, as in Pekko. Sending an unregistered type, or a message over 16 MiB, raises `SerializationError` at `tell`. A message for a path nobody owns, or one that fails to decode, is a dead letter on the receiving node and the connection stays up. A ref travels with its actor's uid, as `path#uid`, so a message sent to an actor that has since stopped is a dead letter even if a new actor now lives at the same path; a ref from `system.resolve` on a plain path reaches whichever actor lives there. Replies travel on the replying node's own connection back, so the asking side must be listening too (`async with` does that) and `address=` must be a host its peers can reach: it is both the bind and the advertised address, and `127.0.0.1` and `localhost` are different authorities. Message adapters are kept for the actor's lifetime, so create them in `setup` rather than per message. Remoting alone has no membership and no remote `watch`; membership is the [next chapter](05-cluster.md). Without TLS the listener accepts any peer, so run it on a private network or turn on TLS, below.
+A `tell` to a node that is down never blocks or raises; once the handshake times out the message is a dead letter, as in Pekko. Sending an unregistered type, or a message over 16 MiB, raises `SerializationError` at `tell`. A message for a path nobody owns, or one that fails to decode, is a dead letter on the receiving node and the connection stays up. A ref travels with its actor's uid, as `path#uid`, so a message sent to an actor that has since stopped is a dead letter even if a new actor now lives at the same path; a ref from `system.resolve` on a plain path reaches whichever actor lives there. Replies travel on the replying node's own connection back, so the asking side must be listening too (`async with` does that) and `address=` must be a host its peers can reach: it is both the bind and the advertised address, and `127.0.0.1` and `localhost` are different authorities. Message adapters are kept for the actor's lifetime, so create them in `setup` rather than per message. Remoting alone has no membership; that is the [next chapter](05-cluster.md), and remote `watch` is [below](#watching-remote-actors). Without TLS the listener accepts any peer, so run it on a private network or turn on TLS, below.
 
 ### Quarantine
 
@@ -127,6 +127,49 @@ async def watch_quarantines() -> None:
         system.event_stream.tell(
             EventStream.Subscribe(QuarantinedEvent, FunctionRef("log", print))
         )
+```
+
+### System messages
+
+System messages, such as those remote `watch` will send, get Artery's acked delivery. Each association numbers them, keeps each one until the receiver acks it, and resends the unacknowledged ones every `system_message_resend_interval`, so they arrive exactly once and in order. A dropped connection loses none of them: they are resent on the next one, and the peer is not quarantined. A peer that restarts gets a new incarnation, and the messages still unacknowledged by the old one are dead letters. Delivery gives up when nothing has been acked for `give_up_system_message_after` (six hours), or when more than `system_message_buffer_size` messages are unacknowledged. Either way the association is quarantined, because the peer may have missed a message it can never get again.
+
+### Watching remote actors
+
+`ctx.watch` works on a `RemoteRef` once the system runs Pekko's remote watcher. Without a cluster it runs only when you set `use_unsafe_remote_features_outside_cluster`, as in Pekko, because a node judged dead by remoting alone may come back: the flag says you accept that. Without it, a watch of a remote ref logs `Dropped remote Watch: disabled for [...]` and sends nothing, and the system logs once at startup that the cluster is recommended for remote watch.
+
+The watch is a `Watch` system message to the watched node, delivered as above, and that node answers with a `DeathWatchNotification` when the actor stops, or at once if no such actor lives there, so the watcher gets `Terminated` either way. A node that crashes sends nothing, so the remote watcher at `/system/remote-watcher` also heartbeats every node that holds a watched actor, every `heartbeat_interval`, and feeds the answers to a phi accrual failure detector. A node it finds unreachable, checked every `unreachable_nodes_reaper_interval`, is quarantined, and the system publishes `AddressTerminated` for it: every actor watching an actor there gets `Terminated`. A node that never answers the first heartbeat is judged the same way, `expected_response_after` later. The settings are `RemoteSettings.watch_failure_detector`, a `WatchFailureDetectorSettings` with Pekko's defaults, in seconds.
+
+Set the flag on the watched node too: its own remote watcher is what answers the heartbeats. A node without it never answers, so after `acceptable_heartbeat_pause` the watching node takes its actors for dead, as Pekko does. The `mourner` below watches the guardian of a `greeter` node at port 2552, which has to run with the same `RemoteSettings`.
+
+```python
+from typing import Any
+
+from ohra import ActorContext, Behavior, Signal, Terminated
+from ohra.remote import RemoteSettings
+
+
+def mourner(path: str) -> Behavior[Any]:
+    @Behaviors.setup
+    def setup(ctx: ActorContext[Any]) -> Behavior[Any]:
+        ctx.watch(ctx.system.resolve(path))
+
+        def on_signal(ctx: ActorContext[Any], sig: Signal) -> Behavior[Any]:
+            if isinstance(sig, Terminated):
+                print(f"{sig.ref} is gone")
+            return Behaviors.same
+
+        return Behaviors.receive_message(lambda _: Behaviors.same).receive_signal(on_signal)
+
+    return setup
+
+
+async def watch_remotely() -> None:
+    remote = RemoteSettings(use_unsafe_remote_features_outside_cluster=True)
+    greeter = "ohra://greeter@127.0.0.1:2552/user"
+    async with ActorSystem(
+        mourner(greeter), "mourner", address=("127.0.0.1", 2555), remote=remote
+    ):
+        await asyncio.sleep(60)
 ```
 
 ### TLS

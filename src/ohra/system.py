@@ -99,8 +99,6 @@ class ActorSystem[T](ActorRef[T]):
         ).ref
         """Pekko's ``system.eventStream``: dead letters, unhandled and dropped messages are
         published on it, and so is anything sent as ``EventStream.Publish(event)``."""
-        if self.remoting is not None:
-            self.remoting.start_remote_watcher(self._system_root, has_cluster=cluster is not None)
         self.receptionist: Receptionist | None = None
         """The receptionist extension, reached as ``Receptionist(system)``; started below, as
         Pekko's."""
@@ -124,6 +122,8 @@ class ActorSystem[T](ActorRef[T]):
             from .cluster.core import Cluster as _Cluster
 
             self.cluster = _Cluster._start(self, cluster)  # pyright: ignore[reportPrivateUsage]
+        if self.remoting is not None:  # after the cluster, whose watcher subscribes to it
+            self.remoting.start_remote_watcher(self._system_root, self.cluster)
         from .receptionist import Receptionist as _Receptionist
 
         # after the cluster, which decides between the local and the cluster receptionist

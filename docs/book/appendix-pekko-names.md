@@ -37,6 +37,9 @@
 | `pekko.remote.watch-failure-detector.heartbeat-interval`, `threshold`, `max-sample-size`, `min-std-deviation`, `acceptable-heartbeat-pause`, `unreachable-nodes-reaper-interval`, `expected-response-after` | `RemoteSettings(watch_failure_detector=WatchFailureDetectorSettings(heartbeat_interval=..., ...))`, in seconds |
 | `RemoteWatcher`, `WatchRemote`, `UnwatchRemote`, `ArteryHeartbeat`, `ArteryHeartbeatRsp` | the same names in `ohra.remote.remote_watcher`, internal; the actor is `remote_watcher(...)` at `/system/remote-watcher` |
 | `AddressTerminatedTopic` | `system.address_terminated_topic`, internal |
+| `ClusterRemoteWatcher` | `ClusterRemoteWatcher` in `ohra.cluster.remote_watcher`, internal; the actor is `cluster_remote_watcher(...)` at `/system/remote-watcher` on every cluster node |
+| `ClusterEvent.MemberTombstonesChanged` | `MemberTombstonesChanged` in `ohra.cluster.core`, internal |
+| `pekko.cluster.quarantine-removed-node-after` | `ClusterSettings.quarantine_removed_node_after`, in seconds |
 | serialization bindings and manifests | `@remotable` on a frozen dataclass; self-describing JSON with `$type` and `$ref` |
 | `pekko.cluster.seed-nodes` and the other `pekko.cluster.*` settings | `ActorSystem(..., cluster=ClusterSettings(seed_nodes=(Address(name, host, port), ...), ...))`; the failure detector settings are `ClusterSettings` fields in seconds |
 | `pekko.cluster.roles`, `pekko.cluster.role.<name>.min-nr-of-members` | `ClusterSettings(roles=frozenset({...}), min_nr_of_members_of_role={...})` |

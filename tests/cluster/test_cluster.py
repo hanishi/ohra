@@ -41,6 +41,7 @@ from ohra.cluster.core import (
     Leave,
     MemberEvent,
     MemberRemoved,
+    MemberTombstonesChanged,
     MemberUp,
     MemberWeaklyUp,
     ReachabilityEvent,
@@ -385,6 +386,49 @@ async def test_new_incarnation_replaces_the_old():
         assert [(e.member.unique_address.uid, e.previous_status) for e in removed] == [
             (old_uid, "down")
         ]
+
+
+async def removed_tombstone(
+    stack: AsyncExitStack,
+) -> tuple[ActorSystem[Any], UniqueAddress, list[ClusterDomainEvent]]:
+    """Three nodes up, b crashed and downed: a's view once b is removed, b's unique address, and
+    what a probe subscribed to MemberTombstonesChanged on a got."""
+    p1, p2, p3 = free_port(), free_port(), free_port()
+    a, b, c = [await stack.enter_async_context(cluster_node("c", p, [p1])) for p in (p1, p2, p3)]
+    await eventually(lambda: all(all_up(n, 3) for n in (a, b, c)), timeout=5)
+    events: list[ClusterDomainEvent] = []
+    Cluster(a).subscriptions.tell(Subscribe(probe(events), MemberTombstonesChanged))
+    b_node = Cluster(b).self_unique_address
+    await crash(b)
+    await eventually(lambda: unreachable_ports(a) == {p2}, timeout=5)
+    Cluster(a).manager.tell(Down(b_node.address))
+    await eventually(lambda: all_up(a, 2) and all_up(c, 2), timeout=5)
+    return a, b_node, events
+
+
+async def test_a_removed_member_is_published_as_a_tombstone():
+    async with AsyncExitStack() as stack:
+        _, b_node, events = await removed_tombstone(stack)
+        await eventually(
+            lambda: any(
+                isinstance(e, MemberTombstonesChanged) and b_node in e.tombstones for e in events
+            )
+        )
+
+
+async def test_a_late_subscriber_gets_the_tombstones_first():
+    async with AsyncExitStack() as stack:
+        a, b_node, _ = await removed_tombstone(stack)
+        late: list[ClusterDomainEvent] = []
+        Cluster(a).subscriptions.tell(Subscribe(probe(late), ClusterDomainEvent))
+        await eventually(lambda: bool(late))
+        assert late[0] == MemberTombstonesChanged(frozenset({b_node}))
+
+
+def test_quarantine_removed_node_after_defaults_to_pekkos_and_must_be_positive():
+    assert ClusterSettings().quarantine_removed_node_after == 5.0
+    with pytest.raises(ValueError, match="quarantine_removed_node_after must be > 0"):
+        ClusterSettings(quarantine_removed_node_after=0)
 
 
 async def test_weakly_up_when_convergence_is_blocked():

@@ -69,7 +69,7 @@ class RemoteSettings:
     - ``use_unsafe_remote_features_outside_cluster``: watch remote actors without a cluster: the
       remote watcher starts and heartbeats the nodes of watched actors, as Pekko's
       ``pekko.remote.use-unsafe-remote-features-outside-cluster``. Off, a remote watch is
-      dropped with a warning.
+      dropped with a warning, except of an actor on a cluster member from a cluster node.
     - ``watch_failure_detector``: the remote watcher's failure detector.
     """
 

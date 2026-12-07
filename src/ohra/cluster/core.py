@@ -78,6 +78,9 @@ class ClusterSettings:
     """Pekko's pekko.cluster.roles; must not start with ``dc-``, which is reserved."""
     min_nr_of_members_of_role: Mapping[str, int] = field(default_factory=dict[str, int])
     prune_gossip_tombstones_after: float = 86400.0
+    quarantine_removed_node_after: float = 5.0
+    """A gracefully removed member is quarantined this long after its removal, giving the
+    singleton time to hand over; a downed member is quarantined at once."""
     gossip_different_view_probability: float = 0.8
     reduce_gossip_different_view_probability: int = 400
     max_gossips_before_shutting_down_myself: int = 5
@@ -110,6 +113,7 @@ class ClusterSettings:
             "leader_actions_interval", "unreachable_nodes_reaper_interval", "heartbeat_interval",
             "heartbeat_expected_response_after", "failure_detector_threshold",
             "failure_detector_min_std_deviation", "prune_gossip_tombstones_after",
+            "quarantine_removed_node_after",
             "monitored_by_nr_of_members", "failure_detector_max_sample_size", "min_nr_of_members",
             "reduce_gossip_different_view_probability",
         )  # fmt: skip
@@ -267,6 +271,14 @@ class ReachabilityChanged(ClusterDomainEvent):
     """Internal, as Pekko's: the reachability table changed."""
 
     reachability: Reachability
+
+
+@dataclass(frozen=True)
+class MemberTombstonesChanged(ClusterDomainEvent):
+    """Internal, as Pekko's: the removed members the gossip keeps tombstones for changed. The
+    cluster's remote watcher answers a watch of a node among them at once."""
+
+    tombstones: frozenset[UniqueAddress]
 
 
 @dataclass(frozen=True)
@@ -751,9 +763,17 @@ def diff_reachability(old: MembershipState, new: MembershipState) -> list[Reacha
     return [ReachabilityChanged(new.latest_gossip.reachability)]
 
 
+def diff_tombstones(old: MembershipState, new: MembershipState) -> list[MemberTombstonesChanged]:
+    if dict(new.latest_gossip.tombstones) == dict(old.latest_gossip.tombstones):  # Pekko's Map
+        return []
+    return [MemberTombstonesChanged(frozenset(n for n, _ in new.latest_gossip.tombstones))]
+
+
 def publish_diff(
     old: MembershipState, new: MembershipState, pub: Callable[[ClusterDomainEvent], None]
 ) -> None:
+    for e in diff_tombstones(old, new):
+        pub(e)
     for e in diff_member_events(old, new):
         pub(e)
         # Pekko Typed's SelfUp and SelfRemoved

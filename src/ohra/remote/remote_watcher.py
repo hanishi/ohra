@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from ..behavior import Behavior, Behaviors
 from ..ref import ActorRef
-from ..signals import Signal, Terminated, address_terminated, existence_confirmed
+from ..signals import PostStop, Signal, Terminated, address_terminated, existence_confirmed
 from .control import HeartbeatMessage
 from .remoting import Address, RemoteRef, UniqueAddress
 from .serialization import remotable
@@ -113,7 +113,9 @@ type RemoteWatcherCommand = (
 
 
 @dataclass(frozen=True)
-class _State:
+class RemoteWatcherState:
+    """The remote watcher's state, passed to each of its methods and returned changed."""
+
     # actors this node watches: watchee -> its local watchers
     watching: Mapping[ActorRef[Any], frozenset[ActorRef[Any]]]
     # nodes this node expects heartbeats from: address -> its watchees
@@ -141,6 +143,240 @@ def watch_failure_detector(
     )
 
 
+class RemoteWatcher[S: RemoteWatcherState]:
+    """Pekko's ``RemoteWatcher`` class, method for method, with its state passed in and returned
+    rather than kept in fields. ``ClusterRemoteWatcher`` subclasses it, as the Scala class does."""
+
+    def __init__(
+        self,
+        ctx: ActorContext[Any],
+        timers: TimerScheduler[Any],
+        failure_detector: FailureDetectorRegistry,
+        heartbeat_interval: float,
+        unreachable_reaper_interval: float,
+        heartbeat_expected_response_after: float,
+    ) -> None:
+        remoting = ctx.system.remoting
+        assert remoting is not None, "the remote watcher needs remoting"
+        self.ctx = ctx
+        self.timers = timers
+        self.remoting = remoting
+        self.log = ctx.log
+        self.failure_detector = failure_detector
+        self.heartbeat_interval = heartbeat_interval
+        self.unreachable_reaper_interval = unreachable_reaper_interval
+        self.heartbeat_expected_response_after = heartbeat_expected_response_after
+        # this actor's path on any node: Pekko's RootActorPath(a) / self.path.elements
+        self.elements = ctx.self.path[len(remoting.address.root) :]
+
+    def start(self, st: S) -> Behavior[Any]:
+        """Pekko's constructor: the heartbeat and reaper ticks, then ``receive``."""
+        self.timers.start_timer_with_fixed_delay(
+            "heartbeat", HeartbeatTick(), self.heartbeat_interval
+        )
+        self.timers.start_timer_with_fixed_delay(
+            "reap", ReapUnreachableTick(), self.unreachable_reaper_interval
+        )
+        return self.behavior(st)
+
+    def behavior(self, st: S) -> Behavior[Any]:
+        def on_message(_: ActorContext[Any], msg: object) -> Behavior[Any]:
+            new = self.receive(msg, st)
+            return Behaviors.same if new is st else self.behavior(new)
+
+        def on_signal(_: ActorContext[Any], sig: Signal) -> Behavior[Any]:
+            if isinstance(sig, Terminated):
+                return self.behavior(self.terminated(sig, st))
+            if sig is PostStop:
+                self.post_stop()
+            return Behaviors.same
+
+        return Behaviors.receive(on_message).receive_signal(on_signal)
+
+    def post_stop(self) -> None:
+        """Pekko's ``postStop``."""
+
+    def receive(self, msg: object, st: S) -> S:
+        match msg:
+            case HeartbeatTick():
+                self.send_heartbeat(st)
+            case ArteryHeartbeat(reply_to):
+                reply_to.tell(ArteryHeartbeatRsp(self.remoting.address))
+            case ArteryHeartbeatRsp(from_):
+                return self.receive_heartbeat_rsp(from_, st)
+            case ReapUnreachableTick():
+                return self.reap_unreachable(st)
+            case ExpectedFirstHeartbeat(from_):
+                self.trigger_first_heartbeat(from_, st)
+            case WatchRemote(watchee, watcher):
+                return self.add_watch(watchee, watcher, st)
+            case UnwatchRemote(watchee, watcher):
+                return self.remove_watch(watchee, watcher, st)
+            case GetStats(reply_to):
+                reply_to.tell(self.stats(st))
+            case _:
+                pass
+        return st
+
+    def receive_heartbeat_rsp(self, from_: UniqueAddress, st: S) -> S:
+        address = from_.address
+        if self.failure_detector.is_monitoring(address):
+            self.log.debug("Received heartbeat rsp from [%s]", address)
+        else:
+            self.log.debug("Received first heartbeat rsp from [%s]", address)
+        if address in st.watchee_by_nodes and address not in st.unreachable:
+            if st.address_uids.get(address) != from_.uid:
+                self.re_watch(address, st)
+            st = replace(st, address_uids={**st.address_uids, address: from_.uid})
+            self.failure_detector.heartbeat(address)
+        return st
+
+    def reap_unreachable(self, st: S) -> S:
+        for a in st.watchee_by_nodes:
+            if a not in st.unreachable and not self.failure_detector.is_available(a):
+                self.log.warning("Detected unreachable: [%s]", a)
+                self.quarantine(
+                    a,
+                    st.address_uids.get(a),
+                    "Deemed unreachable by remote failure detector",
+                    False,
+                )
+                self.publish_address_terminated(a)
+                st = replace(st, unreachable=st.unreachable | {a})
+        return st
+
+    def publish_address_terminated(self, address: Address) -> None:
+        self.log.debug("Publish AddressTerminated [%s]", address)
+        self.ctx.system.address_terminated_topic.publish(address)
+
+    def quarantine(self, address: Address, uid: int | None, reason: str, harmless: bool) -> None:
+        self.remoting.quarantine(address, uid, reason, harmless)
+
+    def should_watch(self, watchee: ActorRef[Any], st: S) -> bool:
+        """Whether ``use_unsafe_remote_features_outside_cluster`` is on; the cluster's watcher
+        overrides it."""
+        return self.remoting.settings.use_unsafe_remote_features_outside_cluster
+
+    def address_of(self, ref: ActorRef[Any]) -> Address:
+        return ref.address if isinstance(ref, RemoteRef) else self.remoting.address.address
+
+    def add_watch(self, watchee: ActorRef[Any], watcher: ActorRef[Any], st: S) -> S:
+        assert watcher != self.ctx.self
+        self.log.debug("Watching: [%s -> %s]", watcher, watchee)
+        if self.should_watch(watchee, st):
+            watchers = st.watching.get(watchee, frozenset())
+            st = replace(st, watching={**st.watching, watchee: watchers | {watcher}})
+            st = self.watch_node(watchee, st)
+            # add watch from self, this will actually send a Watch to the target when necessary
+            self.ctx.watch(watchee)
+        else:
+            self.remoting.warn_if_unsafe_deathwatch_without_cluster(watchee, watcher, "Watch")
+        return st
+
+    def watch_node(self, watchee: ActorRef[Any], st: S) -> S:
+        address = self.address_of(watchee)
+        if address not in st.watchee_by_nodes and address in st.unreachable:
+            # first watch to that node after a previous unreachable
+            st = replace(st, unreachable=st.unreachable - {address})
+            self.failure_detector.remove(address)
+        watchees = st.watchee_by_nodes.get(address, frozenset())
+        return replace(st, watchee_by_nodes={**st.watchee_by_nodes, address: watchees | {watchee}})
+
+    def remove_watch(self, watchee: ActorRef[Any], watcher: ActorRef[Any], st: S) -> S:
+        assert watcher != self.ctx.self
+        if not self.should_watch(watchee, st):
+            self.remoting.warn_if_unsafe_deathwatch_without_cluster(watchee, watcher, "Unwatch")
+            return st
+        watchers = st.watching.get(watchee)
+        if watchers is None:
+            return st
+        watchers -= {watcher}
+        if watchers:
+            return replace(st, watching={**st.watching, watchee: watchers})
+        self.log.debug("Unwatching: [%s -> %s]", watcher, watchee)
+        # clean up self watch when no more watchers of this watchee
+        self.log.debug("Cleanup self watch of [%s]", watchee.path)
+        self.ctx.unwatch(watchee)
+        return self.remove_watchee(watchee, st)
+
+    def remove_watchee(self, watchee: ActorRef[Any], st: S) -> S:
+        address = self.address_of(watchee)
+        st = replace(st, watching={k: v for k, v in st.watching.items() if k != watchee})
+        watchees = st.watchee_by_nodes.get(address)
+        if watchees is None:
+            return st
+        watchees -= {watchee}
+        if watchees:
+            return replace(st, watchee_by_nodes={**st.watchee_by_nodes, address: watchees})
+        # unwatched last watchee on that node
+        self.log.debug("Unwatched last watchee of node: [%s]", address)
+        return self.unwatch_node(address, st)
+
+    def unwatch_node(self, address: Address, st: S) -> S:
+        self.failure_detector.remove(address)
+        return replace(
+            st,
+            watchee_by_nodes={k: v for k, v in st.watchee_by_nodes.items() if k != address},
+            address_uids={k: v for k, v in st.address_uids.items() if k != address},
+        )
+
+    def terminated(self, t: Terminated, st: S) -> S:
+        from ..cell import send_system_message  # cell imports remoting
+
+        watchee = t.ref
+        self.log.debug("Watchee terminated: [%s]", watchee.path)
+        # When watchee is stopped it sends DeathWatchNotification to this RemoteWatcher,
+        # which will propagate it to all watchers of this watchee.
+        # addressTerminated case is already handled by the watcher itself in DeathWatch
+        if not address_terminated(t):
+            for watcher in st.watching.get(watchee, ()):
+                send_system_message(
+                    watcher, DeathWatchNotification(watchee, existence_confirmed(t), False)
+                )
+        return self.remove_watchee(watchee, st)
+
+    def send_heartbeat(self, st: S) -> None:
+        for a in st.watchee_by_nodes:
+            if a in st.unreachable:
+                continue
+            if self.failure_detector.is_monitoring(a):
+                self.log.debug("Sending Heartbeat to [%s]", a)
+            else:
+                self.log.debug("Sending first Heartbeat to [%s]", a)
+                # schedule the expected first heartbeat for later, which will give the
+                # other side a chance to reply, and also trigger some resends if needed
+                expected = ExpectedFirstHeartbeat(a)
+                if not self.timers.is_timer_active(expected):
+                    self.timers.start_single_timer(
+                        expected, expected, self.heartbeat_expected_response_after
+                    )
+            RemoteRef[ArteryHeartbeat](f"{a.root}{self.elements}", self.remoting).tell(
+                ArteryHeartbeat(self.ctx.self)
+            )
+
+    def trigger_first_heartbeat(self, address: Address, st: S) -> None:
+        if address in st.watchee_by_nodes and not self.failure_detector.is_monitoring(address):
+            self.log.debug("Trigger extra expected heartbeat from [%s]", address)
+            self.failure_detector.heartbeat(address)
+
+    def re_watch(self, address: Address, st: S) -> None:
+        """To ensure that we receive heartbeat messages from the right actor system incarnation
+        we send Watch again for the first HeartbeatRsp (containing the system UID) and if
+        HeartbeatRsp contains a new system UID. Terminated will be triggered if the watchee
+        (including correct Actor UID) does not exist."""
+        from ..cell import send_system_message  # cell imports remoting
+
+        for watchee in st.watchee_by_nodes.get(address, ()):
+            self.log.debug("Re-watch [%s -> %s]", self.ctx.self.path, watchee.path)
+            send_system_message(watchee, Watch(watchee, self.ctx.self))
+
+    def stats(self, st: S) -> Stats:
+        watch_set = frozenset((wee, wer) for wee, wers in st.watching.items() for wer in wers)
+        return Stats(
+            len(watch_set), len(st.watchee_by_nodes), watch_set, frozenset(st.watchee_by_nodes)
+        )
+
+
 def remote_watcher(
     failure_detector: FailureDetectorRegistry,
     heartbeat_interval: float,
@@ -154,230 +390,35 @@ def remote_watcher(
     its two overridable methods; by default they quarantine in remoting and publish on the
     system's AddressTerminatedTopic."""
 
+    class _Watcher(RemoteWatcher[RemoteWatcherState]):
+        def quarantine(
+            self, address: Address, uid: int | None, reason: str, harmless: bool
+        ) -> None:
+            if quarantine is None:
+                super().quarantine(address, uid, reason, harmless)
+            else:
+                quarantine(address, uid, reason, harmless)
+
+        def publish_address_terminated(self, address: Address) -> None:
+            if publish_address_terminated is None:
+                super().publish_address_terminated(address)
+            else:
+                publish_address_terminated(address)
+
     @Behaviors.setup
     def setup(ctx: ActorContext[RemoteWatcherCommand]) -> Behavior[RemoteWatcherCommand]:
-        from ..cell import send_system_message  # cell imports remoting
-
-        remoting = ctx.system.remoting
-        assert remoting is not None, "the remote watcher needs remoting"
-        log = ctx.log
-        fd = failure_detector
-        # this actor's path on any node: Pekko's RootActorPath(a) / self.path.elements
-        elements = ctx.self.path[len(remoting.address.root) :]
-
-        def do_quarantine(address: Address, uid: int | None, reason: str, harmless: bool) -> None:
-            if quarantine is not None:
-                quarantine(address, uid, reason, harmless)
-            else:
-                remoting.quarantine(address, uid, reason, harmless)
-
-        def publish(address: Address) -> None:
-            if publish_address_terminated is not None:
-                publish_address_terminated(address)
-            else:
-                log.debug("Publish AddressTerminated [%s]", address)
-                ctx.system.address_terminated_topic.publish(address)
-
-        def should_watch(_watchee: ActorRef[Any]) -> bool:
-            return remoting.settings.use_unsafe_remote_features_outside_cluster
-
-        def address_of(ref: ActorRef[Any]) -> Address:
-            return ref.address if isinstance(ref, RemoteRef) else remoting.address.address
-
         @Behaviors.with_timers
         def with_timers(
             timers: TimerScheduler[RemoteWatcherCommand],
         ) -> Behavior[RemoteWatcherCommand]:
-            timers.start_timer_with_fixed_delay("heartbeat", HeartbeatTick(), heartbeat_interval)
-            timers.start_timer_with_fixed_delay(
-                "reap", ReapUnreachableTick(), unreachable_reaper_interval
-            )
-
-            def receive_heartbeat_rsp(from_: UniqueAddress, st: _State) -> _State:
-                address = from_.address
-                if fd.is_monitoring(address):
-                    log.debug("Received heartbeat rsp from [%s]", address)
-                else:
-                    log.debug("Received first heartbeat rsp from [%s]", address)
-                if address in st.watchee_by_nodes and address not in st.unreachable:
-                    if st.address_uids.get(address) != from_.uid:
-                        re_watch(address, st)
-                    st = replace(st, address_uids={**st.address_uids, address: from_.uid})
-                    fd.heartbeat(address)
-                return st
-
-            def reap_unreachable(st: _State) -> _State:
-                for a in st.watchee_by_nodes:
-                    if a not in st.unreachable and not fd.is_available(a):
-                        log.warning("Detected unreachable: [%s]", a)
-                        do_quarantine(
-                            a,
-                            st.address_uids.get(a),
-                            "Deemed unreachable by remote failure detector",
-                            False,
-                        )
-                        publish(a)
-                        st = replace(st, unreachable=st.unreachable | {a})
-                return st
-
-            def add_watch(watchee: ActorRef[Any], watcher: ActorRef[Any], st: _State) -> _State:
-                assert watcher != ctx.self
-                log.debug("Watching: [%s -> %s]", watcher, watchee)
-                if should_watch(watchee):
-                    watchers = st.watching.get(watchee, frozenset())
-                    st = replace(st, watching={**st.watching, watchee: watchers | {watcher}})
-                    st = watch_node(watchee, st)
-                    # add watch from self, this will actually send a Watch to the target
-                    ctx.watch(watchee)
-                else:
-                    remoting.warn_if_unsafe_deathwatch_without_cluster(watchee, watcher, "Watch")
-                return st
-
-            def watch_node(watchee: ActorRef[Any], st: _State) -> _State:
-                address = address_of(watchee)
-                if address not in st.watchee_by_nodes and address in st.unreachable:
-                    # first watch to that node after a previous unreachable
-                    st = replace(st, unreachable=st.unreachable - {address})
-                    fd.remove(address)
-                watchees = st.watchee_by_nodes.get(address, frozenset())
-                return replace(
-                    st, watchee_by_nodes={**st.watchee_by_nodes, address: watchees | {watchee}}
-                )
-
-            def remove_watch(watchee: ActorRef[Any], watcher: ActorRef[Any], st: _State) -> _State:
-                assert watcher != ctx.self
-                if not should_watch(watchee):
-                    remoting.warn_if_unsafe_deathwatch_without_cluster(watchee, watcher, "Unwatch")
-                    return st
-                watchers = st.watching.get(watchee)
-                if watchers is None:
-                    return st
-                watchers -= {watcher}
-                if watchers:
-                    return replace(st, watching={**st.watching, watchee: watchers})
-                log.debug("Unwatching: [%s -> %s]", watcher, watchee)
-                # clean up self watch when no more watchers of this watchee
-                log.debug("Cleanup self watch of [%s]", watchee.path)
-                ctx.unwatch(watchee)
-                return remove_watchee(watchee, st)
-
-            def remove_watchee(watchee: ActorRef[Any], st: _State) -> _State:
-                address = address_of(watchee)
-                st = replace(st, watching={k: v for k, v in st.watching.items() if k != watchee})
-                watchees = st.watchee_by_nodes.get(address)
-                if watchees is None:
-                    return st
-                watchees -= {watchee}
-                if watchees:
-                    return replace(st, watchee_by_nodes={**st.watchee_by_nodes, address: watchees})
-                # unwatched last watchee on that node
-                log.debug("Unwatched last watchee of node: [%s]", address)
-                return unwatch_node(address, st)
-
-            def unwatch_node(address: Address, st: _State) -> _State:
-                fd.remove(address)
-                return replace(
-                    st,
-                    watchee_by_nodes={
-                        k: v for k, v in st.watchee_by_nodes.items() if k != address
-                    },
-                    address_uids={k: v for k, v in st.address_uids.items() if k != address},
-                )
-
-            def terminated(t: Terminated, st: _State) -> _State:
-                watchee = t.ref
-                log.debug("Watchee terminated: [%s]", watchee.path)
-                # When watchee is stopped it sends DeathWatchNotification to this RemoteWatcher,
-                # which will propagate it to all watchers of this watchee.
-                # addressTerminated case is already handled by the watcher itself in DeathWatch
-                if not address_terminated(t):
-                    for watcher in st.watching.get(watchee, ()):
-                        send_system_message(
-                            watcher,
-                            DeathWatchNotification(watchee, existence_confirmed(t), False),
-                        )
-                return remove_watchee(watchee, st)
-
-            def send_heartbeat(st: _State) -> None:
-                for a in st.watchee_by_nodes:
-                    if a in st.unreachable:
-                        continue
-                    if fd.is_monitoring(a):
-                        log.debug("Sending Heartbeat to [%s]", a)
-                    else:
-                        log.debug("Sending first Heartbeat to [%s]", a)
-                        # schedule the expected first heartbeat for later, which will give the
-                        # other side a chance to reply, and also trigger some resends if needed
-                        expected = ExpectedFirstHeartbeat(a)
-                        if not timers.is_timer_active(expected):
-                            timers.start_single_timer(
-                                expected, expected, heartbeat_expected_response_after
-                            )
-                    RemoteRef[ArteryHeartbeat](f"{a.root}{elements}", remoting).tell(
-                        ArteryHeartbeat(ctx.self)
-                    )
-
-            def trigger_first_heartbeat(address: Address, st: _State) -> None:
-                if address in st.watchee_by_nodes and not fd.is_monitoring(address):
-                    log.debug("Trigger extra expected heartbeat from [%s]", address)
-                    fd.heartbeat(address)
-
-            def re_watch(address: Address, st: _State) -> None:
-                """To ensure that we receive heartbeat messages from the right actor system
-                incarnation we send Watch again for the first HeartbeatRsp (containing the system
-                UID) and if HeartbeatRsp contains a new system UID. Terminated will be triggered
-                if the watchee (including correct Actor UID) does not exist."""
-                for watchee in st.watchee_by_nodes.get(address, ()):
-                    log.debug("Re-watch [%s -> %s]", ctx.self.path, watchee.path)
-                    send_system_message(watchee, Watch(watchee, ctx.self))
-
-            def stats(st: _State) -> Stats:
-                watch_set = frozenset(
-                    (wee, wer) for wee, wers in st.watching.items() for wer in wers
-                )
-                return Stats(
-                    len(watch_set),
-                    len(st.watchee_by_nodes),
-                    watch_set,
-                    frozenset(st.watchee_by_nodes),
-                )
-
-            def active(st: _State) -> Behavior[RemoteWatcherCommand]:
-                def on_message(
-                    ctx: ActorContext[RemoteWatcherCommand], msg: RemoteWatcherCommand
-                ) -> Behavior[RemoteWatcherCommand]:
-                    match msg:
-                        case HeartbeatTick():
-                            send_heartbeat(st)
-                            return Behaviors.same
-                        case ArteryHeartbeat(reply_to):
-                            reply_to.tell(ArteryHeartbeatRsp(remoting.address))
-                            return Behaviors.same
-                        case ArteryHeartbeatRsp(from_):
-                            return active(receive_heartbeat_rsp(from_, st))
-                        case ReapUnreachableTick():
-                            return active(reap_unreachable(st))
-                        case ExpectedFirstHeartbeat(from_):
-                            trigger_first_heartbeat(from_, st)
-                            return Behaviors.same
-                        case WatchRemote(watchee, watcher):
-                            return active(add_watch(watchee, watcher, st))
-                        case UnwatchRemote(watchee, watcher):
-                            return active(remove_watch(watchee, watcher, st))
-                        case GetStats(reply_to):
-                            reply_to.tell(stats(st))
-                            return Behaviors.same
-
-                def on_signal(
-                    ctx: ActorContext[RemoteWatcherCommand], sig: Signal
-                ) -> Behavior[RemoteWatcherCommand]:
-                    if isinstance(sig, Terminated):
-                        return active(terminated(sig, st))
-                    return Behaviors.same
-
-                return Behaviors.receive(on_message).receive_signal(on_signal)
-
-            return active(_State({}, {}, frozenset(), {}))
+            return _Watcher(
+                ctx,
+                timers,
+                failure_detector,
+                heartbeat_interval,
+                unreachable_reaper_interval,
+                heartbeat_expected_response_after,
+            ).start(RemoteWatcherState({}, {}, frozenset(), {}))
 
         return with_timers
 

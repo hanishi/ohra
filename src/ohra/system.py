@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Self
 from .behavior import Behavior, Behaviors
 from .cell import ActorCell
 from .eventstream import (
+    AddressTerminatedTopic,
     DeadLetter,
     Dropped,
     EventStream,
@@ -60,6 +61,8 @@ class ActorSystem[T](ActorRef[T]):
         self.scheduler: Scheduler = scheduler or EventLoopScheduler()
         """Pekko's ``system.scheduler``: actor timers, backoff delays and asks from the system
         and from actors run on it."""
+        self.address_terminated_topic = AddressTerminatedTopic()
+        """Pekko's ``AddressTerminatedTopic``: internal, for remote death watch."""
         self.log = logging.getLogger(f"ohra.system.{name}")
         self._dead_letters = logging.getLogger("ohra.dead_letters")
         if cluster is not None and address is None:
@@ -96,6 +99,8 @@ class ActorSystem[T](ActorRef[T]):
         ).ref
         """Pekko's ``system.eventStream``: dead letters, unhandled and dropped messages are
         published on it, and so is anything sent as ``EventStream.Publish(event)``."""
+        if self.remoting is not None:
+            self.remoting.start_remote_watcher(self._system_root, has_cluster=cluster is not None)
         self.receptionist: Receptionist | None = None
         """The receptionist extension, reached as ``Receptionist(system)``; started below, as
         Pekko's."""

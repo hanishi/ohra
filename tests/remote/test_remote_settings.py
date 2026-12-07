@@ -5,7 +5,12 @@ Apache Pekko's ``pekko.remote.artery.advanced`` settings, ``Control.scala`` and
 import pytest
 
 from ohra import ActorSystem, Behaviors
-from ohra.remote import RemoteSettings, Serialization, UniqueAddress
+from ohra.remote import (
+    RemoteSettings,
+    Serialization,
+    UniqueAddress,
+    WatchFailureDetectorSettings,
+)
 from ohra.remote.control import (
     ActorSystemTerminating,
     ActorSystemTerminatingAck,
@@ -46,6 +51,38 @@ def test_defaults_are_pekkos():
 def test_a_duration_must_be_positive(field: str):
     with pytest.raises(ValueError):
         RemoteSettings(**{field: 0})  # pyright: ignore[reportArgumentType]
+
+
+def test_watch_failure_detector_defaults_are_pekkos():
+    s = RemoteSettings()
+    assert s.use_unsafe_remote_features_outside_cluster is False
+    w = s.watch_failure_detector
+    assert (w.heartbeat_interval, w.threshold, w.max_sample_size) == (1, 10.0, 200)
+    assert (w.min_std_deviation, w.acceptable_heartbeat_pause) == (0.1, 10)
+    assert (w.unreachable_nodes_reaper_interval, w.expected_response_after) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("heartbeat_interval", 0),
+        ("threshold", 0),
+        ("max_sample_size", 0),
+        ("min_std_deviation", 0),
+        ("acceptable_heartbeat_pause", -1),
+        ("unreachable_nodes_reaper_interval", 0),
+        ("expected_response_after", 0),
+    ],
+)
+def test_watch_failure_detector_rejects_bad_values(field: str, value: float):
+    with pytest.raises(ValueError):
+        WatchFailureDetectorSettings(**{field: value})  # pyright: ignore[reportArgumentType]
+
+
+def test_a_zero_acceptable_heartbeat_pause_is_allowed():
+    assert (
+        WatchFailureDetectorSettings(acceptable_heartbeat_pause=0).acceptable_heartbeat_pause == 0
+    )
 
 
 async def test_remote_settings_need_an_address():

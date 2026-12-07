@@ -36,6 +36,7 @@ from .behavior import (
 )
 from .context import ActorContext
 from .mailbox import MailboxOverflowError, MailboxSelector
+from .eventstream import AddressTerminated
 from .ref import ActorRef, FunctionRef, LocalRef, PromiseRef, new_uid
 from .result import Failure, Success, Try
 from .routers import PoolRouter
@@ -44,6 +45,8 @@ from .signals import ChildFailed, DeathPactError, PostStop, PreRestart, Signal, 
 from .supervision import Backoff, Restart, Resume, Stop
 
 if TYPE_CHECKING:
+    from .remote.remoting import Address
+    from .remote.sysmsg import SystemMessage
     from .system import ActorSystem
 
 
@@ -58,28 +61,48 @@ _STOP = _StopMsg()
 
 
 @dataclass(frozen=True, slots=True)
+class NamedWatcher:
+    """A watcher on another node, its remote watcher, with the name its ``Watch`` gave the
+    watchee: ``path#uid``, or the plain path. The ``DeathWatchNotification`` names the actor the
+    same way, so the watching node matches it to the ref it watched, and an ``Unwatch`` by one
+    name leaves a watch by the other."""
+
+    ref: ActorRef[Any]
+    name: ActorRef[Any]
+
+
+type Watcher = ActorCell[Any] | NamedWatcher | ActorRef[Any]
+"""A watcher of an actor: a local actor's cell, a remote watcher with the name it watched by, or,
+for an ask ref, a ref on another node."""
+
+
+@dataclass(frozen=True, slots=True)
 class _Watch:
     """Pekko's ``Watch(watchee, watcher)``: ``watchee`` is this actor's own ref or one of its
     function refs."""
 
-    watcher: ActorCell[Any]
+    watcher: Watcher
     watchee: ActorRef[Any]
 
 
 @dataclass(frozen=True, slots=True)
 class _Unwatch:
-    watcher: ActorCell[Any]
+    watcher: Watcher
     watchee: ActorRef[Any]
 
 
 @dataclass(frozen=True, slots=True)
 class _DeathNotify:
     """Pekko's ``DeathWatchNotification``: ``ref`` stopped. ``cell`` is the actor that stopped when
-    ``ref`` is its own ref (a parent's bookkeeping and ``ChildFailed`` need it), else None."""
+    ``ref`` is its own ref (a parent's bookkeeping and ``ChildFailed`` need it), else None.
+    ``existence_confirmed`` is false when ``ref`` never existed or was gone already, and
+    ``address_terminated`` true when its node was judged dead, as Pekko's flags."""
 
     ref: ActorRef[Any]
     cell: ActorCell[Any] | None
     failure: BaseException | None
+    existence_confirmed: bool = True
+    address_terminated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +118,7 @@ def _sent(msg: object) -> object:
 
 
 _DROP = object()
+_NOT_WATCHED = object()
 _POISON = object()  # a user-queue stop: processed in order, after the messages ahead of it
 
 
@@ -275,7 +299,7 @@ class ActorCell[T]:
         # Pekko's DeathWatch: what this actor watches, by ref, with its termination message
         self.watching: dict[ActorRef[Any], tuple[T] | None] = {}
         # who watches this actor's own ref and each of its function refs
-        self.watched_by: dict[ActorRef[Any], set[ActorCell[Any]]] = {}
+        self.watched_by: dict[ActorRef[Any], set[Watcher]] = {}
         self.failure: BaseException | None = None
         self.stopping = False
         self.terminated = False
@@ -362,7 +386,8 @@ class ActorCell[T]:
     def send_sys(self, msg: object) -> None:
         if self.terminated:
             if isinstance(msg, _Watch):  # watching a dead actor: notify right away
-                msg.watcher.send_sys(self._death_notify(msg.watchee))
+                note = self._death_notify(msg.watchee)
+                notify_watcher(msg.watcher, replace(note, existence_confirmed=False))
             return
         if self._sys is None:
             self._sys = deque()
@@ -432,7 +457,7 @@ class ActorCell[T]:
     def watch(self, ref: ActorRef[Any], custom: tuple[T] | None) -> None:
         """Pekko's ``DeathWatch.watch``/``watchWith``, per ref: an actor, one of its function
         refs, or a ref to no actor (``EmptyLocalActorRef``), which answers at once."""
-        from .remote.remoting import EmptyLocalActorRef  # remoting imports this module
+        from .remote.remoting import EmptyLocalActorRef, RemoteRef  # remoting imports this module
 
         if ref == self.ref:
             return
@@ -446,7 +471,7 @@ class ActorCell[T]:
             return
         if isinstance(ref, EmptyLocalActorRef):  # Pekko's EmptyLocalActorRef answers Watch
             self.watching[ref] = custom
-            self.send_sys(_DeathNotify(ref, None, None))
+            self.send_sys(_DeathNotify(ref, None, None, existence_confirmed=False))
             return
         if isinstance(ref, PromiseRef):  # Pekko's PromiseActorRef: Terminated when the ask ends
             self.watching[ref] = custom
@@ -455,26 +480,84 @@ class ActorCell[T]:
             else:
                 ref.add_watcher(self)
             return
+        if isinstance(ref, RemoteRef):  # Pekko's RemoteActorRef: to the remote watcher
+            from .remote.sysmsg import Watch
+
+            self.watching[ref] = custom
+            self._maintain_address_terminated_subscription()
+            send_system_message(ref, Watch(ref, self.ref))
+            return
         other = _cell_of(ref)
         self.watching[ref] = custom
         other.send_sys(_Watch(self, ref))
 
     def unwatch(self, ref: ActorRef[Any]) -> None:
-        self.watching.pop(ref, None)
+        from .remote.remoting import RemoteRef  # remoting imports this module
+        from .remote.sysmsg import Unwatch
+
+        was_watching = self.watching.pop(ref, _NOT_WATCHED) is not _NOT_WATCHED
         if isinstance(ref, PromiseRef):
             ref.remove_watcher(self)
+        elif isinstance(ref, RemoteRef):
+            if was_watching:
+                send_system_message(ref, Unwatch(ref, self.ref))
+                self._maintain_address_terminated_subscription()
         elif is_local_actor(ref):
             _cell_of(ref).send_sys(_Unwatch(self, ref))
 
     def _unwatch_watched(self) -> None:
         """Pekko's ``unwatchWatchedActors``: a stopping actor leaves the books of what it
         watches, so they do not keep it as a watcher."""
+        from .remote.remoting import RemoteRef  # remoting imports this module
+        from .remote.sysmsg import Unwatch
+
         for ref in self.watching:
             if isinstance(ref, PromiseRef):
                 ref.remove_watcher(self)
+            elif isinstance(ref, RemoteRef):
+                send_system_message(ref, Unwatch(ref, self.ref))
             elif is_local_actor(ref):
                 _cell_of(ref).send_sys(_Unwatch(self, ref))
         self.watching.clear()
+
+    def _maintain_address_terminated_subscription(self) -> None:
+        """Pekko's ``maintainAddressTerminatedSubscription``: subscribed to the system's
+        AddressTerminatedTopic exactly while this actor watches a remote ref or is watched by
+        one. Called after each change that involves a remote ref."""
+        from .remote.remoting import RemoteRef  # remoting imports this module
+
+        topic = self.system.address_terminated_topic
+        if not self.terminated and (
+            any(isinstance(r, RemoteRef) for r in self.watching)
+            or any(not isinstance(w, ActorCell) for ws in self.watched_by.values() for w in ws)
+        ):
+            topic.subscribe(self)
+        else:
+            topic.unsubscribe(self)
+
+    def _address_terminated(self, address: Address) -> None:
+        """Pekko's ``addressTerminated``: the node at ``address`` is dead, so its watchers are
+        forgotten and each watched actor there is reported terminated."""
+        from .remote.remoting import RemoteRef  # remoting imports this module
+
+        for watchee, watchers in list(self.watched_by.items()):
+            watchers -= {
+                w
+                for w in watchers
+                if isinstance(w, NamedWatcher)
+                and isinstance(w.ref, RemoteRef)
+                and w.ref.address == address
+            }
+            if not watchers:
+                del self.watched_by[watchee]
+        for ref in self.watching:
+            if isinstance(ref, RemoteRef) and ref.address == address:
+                self.send_sys(
+                    _DeathNotify(
+                        ref, None, None, existence_confirmed=False, address_terminated=True
+                    )
+                )
+        self._maintain_address_terminated_subscription()
 
     def _death_notify(self, ref: ActorRef[Any]) -> _DeathNotify:
         """The notification for ``ref``, this actor's own ref or one of its function refs."""
@@ -552,25 +635,45 @@ class ActorCell[T]:
             case _StopMsg():
                 self._behavior = _STOPPED
             case _Watch(watcher, watchee):
-                self.watched_by.setdefault(watchee, set()).add(watcher)
+                # Pekko's addWatcher: the watchee is this actor or one of its function refs
+                if watchee == self.ref or watchee in self.function_refs.values():
+                    self.watched_by.setdefault(watchee, set()).add(watcher)
+                    if not isinstance(watcher, ActorCell):
+                        self._maintain_address_terminated_subscription()
+                else:
+                    self.log.warning(
+                        "BUG: illegal Watch(%s,%s) for %s", watchee, watcher, self.ref
+                    )
             case _Unwatch(watcher, watchee):
                 watchers = self.watched_by.get(watchee)
                 if watchers is not None:
                     watchers.discard(watcher)
                     if not watchers:
                         del self.watched_by[watchee]
+                if not isinstance(watcher, ActorCell):
+                    self._maintain_address_terminated_subscription()
+            case AddressTerminated(address):
+                self._address_terminated(address)
             case _DeathNotify(ref, cell, failure):
                 if cell is not None and self.children.get(cell.name) is cell:
                     del self.children[cell.name]
                 if ref in self.watching:
                     custom = self.watching.pop(ref)
+                    from .remote.remoting import RemoteRef  # remoting imports this module
+
+                    if isinstance(ref, RemoteRef):  # Pekko's watchedActorTerminated
+                        self._maintain_address_terminated_subscription()
                     if custom is not None:
                         self._set(await self._deliver(self._behavior, custom[0]))
                     else:
                         sig = (
                             ChildFailed(ref, failure)
                             if failure is not None and cell is not None and cell.parent is self
-                            else Terminated(ref)
+                            else Terminated(
+                                ref,
+                                _existence_confirmed=m.existence_confirmed,
+                                _address_terminated=m.address_terminated,
+                            )
                         )
                         self._set(await self._signal(self._behavior, sig))
             case _BackoffRestart() | _ResetRestartCount():
@@ -882,12 +985,20 @@ class ActorCell[T]:
         self._dead_letters(self._user)
         self.function_refs.clear()
         self._unwatch_watched()
+        # Pekko's tellWatchersWeDied: the remote watchers first, then the local ones
         for watchee, watchers in self.watched_by.items():
             note = self._death_notify(watchee)
             for w in watchers:
-                w.send_sys(note)
+                if not isinstance(w, ActorCell):
+                    notify_watcher(w, note)
+        for watchee, watchers in self.watched_by.items():
+            note = self._death_notify(watchee)
+            for w in watchers:
+                if isinstance(w, ActorCell):
+                    w.send_sys(note)
         if self.parent is not None and self.parent not in self.watched_by.get(self.ref, ()):
             self.parent.send_sys(self._death_notify(self.ref))
+        self.system.address_terminated_topic.unsubscribe(self)
         if not self.done.done():
             self.done.set_result(None)
 
@@ -896,6 +1007,70 @@ def death_notification(ref: ActorRef[Any]) -> object:
     """The system message telling a watcher that ``ref``, which is not an actor of its own (an ask
     ref), has ended."""
     return _DeathNotify(ref, None, None)
+
+
+def notify_watcher(watcher: Watcher, note: object) -> None:
+    """Tells ``watcher`` of the death in ``note``, a ``_DeathNotify``: a cell gets it as its
+    system message, a ref on another node a ``DeathWatchNotification`` (never address
+    terminated: that one each node decides for itself)."""
+    assert isinstance(note, _DeathNotify)
+    if isinstance(watcher, ActorCell):
+        watcher.send_sys(note)
+        return
+    from .remote.sysmsg import DeathWatchNotification
+
+    if isinstance(watcher, NamedWatcher):
+        dwn = DeathWatchNotification(watcher.name, note.existence_confirmed, False)
+        send_system_message(watcher.ref, dwn)
+    else:
+        send_system_message(
+            watcher, DeathWatchNotification(note.ref, note.existence_confirmed, False)
+        )
+
+
+def send_system_message(
+    recipient: ActorRef[Any], message: SystemMessage, name: ActorRef[Any] | None = None
+) -> None:
+    """Pekko's ``InternalActorRef.sendSystemMessage`` for ohra's refs: a ref on another node sends
+    it there; a local actor, or the owner of a message adapter, gets it as its own system
+    message; an ask ref and a ref to no actor answer a watch as Pekko's ``PromiseActorRef`` and
+    ``EmptyLocalActorRef`` do. ``name`` is the recipient as a ``Watch`` or ``Unwatch`` from
+    another node addressed it, kept with the watcher (``NamedWatcher``)."""
+    from .remote.remoting import EmptyLocalActorRef, RemoteRef  # remoting imports this module
+    from .remote.sysmsg import DeathWatchNotification, Unwatch, Watch
+
+    match recipient, message:
+        case RemoteRef(), _:
+            recipient.send_system_message(message)
+        case EmptyLocalActorRef(), Watch(watchee, watcher):
+            # Pekko's EmptyLocalActorRef.specialHandle: no actor, so it is dead already
+            if watchee == recipient and watcher != recipient:
+                send_system_message(watcher, DeathWatchNotification(watchee, False, False))
+        case EmptyLocalActorRef(), _:
+            pass  # Unwatch is ignored, as Pekko's
+        case PromiseRef(), Watch(watchee, watcher):
+            if watchee == recipient and watcher != recipient:
+                if recipient.ended:
+                    send_system_message(watcher, DeathWatchNotification(watchee, True, False))
+                else:
+                    recipient.add_watcher(watcher)
+        case PromiseRef(), Unwatch(watchee, watcher):
+            if watchee == recipient and watcher != recipient:
+                recipient.remove_watcher(watcher)
+        case _, Watch(watchee, watcher) if is_local_actor(recipient):
+            named = watcher if name is None else NamedWatcher(watcher, name)
+            _cell_of(recipient).send_sys(_Watch(named, watchee))
+        case _, Unwatch(watchee, watcher) if is_local_actor(recipient):
+            named = watcher if name is None else NamedWatcher(watcher, name)
+            _cell_of(recipient).send_sys(_Unwatch(named, watchee))
+        case _, DeathWatchNotification(actor, existence_confirmed, address_terminated) if (
+            is_local_actor(recipient)
+        ):
+            _cell_of(recipient).send_sys(
+                _DeathNotify(actor, None, None, existence_confirmed, address_terminated)
+            )
+        case _:
+            pass  # not an actor: ignored, as Pekko's MinimalActorRef
 
 
 def _cell_of(ref: ActorRef[Any]) -> ActorCell[Any]:

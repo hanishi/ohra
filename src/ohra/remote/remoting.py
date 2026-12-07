@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from ..system import ActorSystem
     from .association import Association
     from .control import HandshakeReq
+    from .sysmsg import SystemMessage
 
 
 @remotable
@@ -127,11 +128,49 @@ class RemoteRef[T](ActorRef[T]):
     def uid(self) -> int:
         return self._uid
 
+    @property
+    def address(self) -> Address:
+        """Pekko's ``path.address``: the node the actor lives on."""
+        return _address_of(self._path)
+
     def tell(self, msg: T) -> None:
         self._remoting.send(self._path, msg, self._uid)
 
     async def offer(self, msg: T) -> None:
         await self._remoting.offer(self._path, msg, self._uid)
+
+    def is_watch_intercepted(self, watchee: ActorRef[Any], watcher: ActorRef[Any]) -> bool:
+        """Pekko's ``isWatchIntercepted``: a watch of this ref by anyone but the remote watcher
+        goes to the remote watcher, which watches on the watcher's behalf; only the remote
+        watcher's own watches go on the wire."""
+        remote_watcher = self._remoting.remote_watcher
+        return remote_watcher is not None and watcher != remote_watcher and watchee == self
+
+    def send_system_message(self, message: SystemMessage) -> None:
+        """Pekko's ``RemoteActorRef.sendSystemMessage``: to the node, with acked delivery, unless
+        it is a watch the remote watcher intercepts."""
+        from .remote_watcher import UnwatchRemote, WatchRemote
+        from .sysmsg import Unwatch, Watch
+
+        remoting = self._remoting
+        remote_watcher = remoting.remote_watcher
+        match message:
+            case Watch(watchee, watcher):
+                if self.is_watch_intercepted(watchee, watcher):
+                    assert remote_watcher is not None
+                    remote_watcher.tell(WatchRemote(watchee, watcher))
+                elif remote_watcher is not None:
+                    remoting.send(self._path, message, self._uid)
+                else:
+                    remoting.warn_if_unsafe_deathwatch_without_cluster(watchee, watcher, "Watch")
+            case Unwatch(watchee, watcher):
+                if self.is_watch_intercepted(watchee, watcher):
+                    assert remote_watcher is not None
+                    remote_watcher.tell(UnwatchRemote(watchee, watcher))
+                elif remote_watcher is not None:
+                    remoting.send(self._path, message, self._uid)
+            case _:
+                remoting.send(self._path, message, self._uid)
 
     def _identity(self) -> tuple[str, int] | None:
         return (self._path, self._uid)
@@ -360,6 +399,8 @@ class Remoting:
 
         self._acker = SystemMessageAcker(address, self.send_control)
         self._ack_reply_to = json.dumps(Serialization.encode(address, str), separators=(",", ":"))
+        self.remote_watcher: ActorRef[Any] | None = None
+        """Pekko's ``provider.remoteWatcher``: ``/system/remote-watcher`` when it runs."""
         self.listening = asyncio.Event()
         """Set once listen() has run, however it went: the cluster waits for it before joining."""
 
@@ -420,9 +461,10 @@ class Remoting:
     def send(self, path: str, msg: object, uid: int = UNDEFINED_UID) -> None:
         """Never blocks and never raises for network reasons; raises SerializationError for an
         unsendable message. A uid pins the recipient's incarnation, as Pekko's recipient ref."""
+        from .sysmsg import SystemMessage
         from .system_message_delivery import AckedDeliveryMessage
 
-        if isinstance(msg, AckedDeliveryMessage):
+        if isinstance(msg, SystemMessage | AckedDeliveryMessage):
             self._send_system(path, msg, uid)
             return
         # before touching the network: an unsendable message opens nothing
@@ -437,9 +479,10 @@ class Remoting:
         association.send(path, uid, msg, frame)
 
     async def offer(self, path: str, msg: object, uid: int = UNDEFINED_UID) -> None:
+        from .sysmsg import SystemMessage
         from .system_message_delivery import AckedDeliveryMessage
 
-        if isinstance(msg, AckedDeliveryMessage):
+        if isinstance(msg, SystemMessage | AckedDeliveryMessage):
             self._send_system(path, msg, uid)  # its delivery holds it until acked
             return
         frame = self._frame(with_uid(path, uid), msg)
@@ -501,6 +544,44 @@ class Remoting:
     def remote_addresses(self) -> frozenset[Address]:
         """Pekko's ``remoteAddresses``: the addresses with an association."""
         return frozenset(self._associations)
+
+    def start_remote_watcher(self, system_root: ActorCell[Any], has_cluster: bool) -> None:
+        """Pekko's ``createOrNone(createRemoteWatcher)``: ``/system/remote-watcher`` runs when
+        ``use_unsafe_remote_features_outside_cluster`` is on (the cluster's own watcher is not
+        ported yet), after ``warnIfUseUnsafeWithoutCluster``'s log line on a system without a
+        cluster."""
+        from .remote_watcher import remote_watcher, watch_failure_detector
+
+        unsafe = self.settings.use_unsafe_remote_features_outside_cluster
+        if not has_cluster:
+            if unsafe:
+                _log.info(
+                    "Cluster not in use - enabling unsafe features anyway because "
+                    "'use_unsafe_remote_features_outside_cluster' has been enabled."
+                )
+            else:
+                _log.warning(
+                    "Cluster not in use - Using the cluster is recommended if you need remote "
+                    "watch."
+                )
+        if not unsafe:
+            return
+        s = self.settings.watch_failure_detector
+        scheduler = self.system.scheduler
+        behavior = remote_watcher(
+            watch_failure_detector(s, lambda: scheduler.current_time),
+            s.heartbeat_interval,
+            s.unreachable_nodes_reaper_interval,
+            s.expected_response_after,
+        )
+        self.remote_watcher = system_root.spawn_child(behavior, "remote-watcher", None).ref
+
+    def warn_if_unsafe_deathwatch_without_cluster(
+        self, watchee: ActorRef[Any], watcher: ActorRef[Any], action: str
+    ) -> None:
+        """Pekko's ``warnIfUnsafeDeathwatchWithoutCluster``: a remote watch dropped because no
+        remote watcher runs."""
+        _log.warning("Dropped remote %s: disabled for [%s -> %s]", action, watcher, watchee)
 
     def complete_handshake(self, peer: UniqueAddress) -> None:
         self.association(peer.address).complete_handshake(peer)
@@ -797,12 +878,25 @@ class Remoting:
                 _log.debug("unknown frame kind %r", other)
 
     def _deliver(self, frame: dict[str, Json]) -> None:
+        from ..cell import send_system_message
+        from .sysmsg import SystemMessage
+
         to, wire = frame.get("to"), frame.get("message")
         message: object = wire  # the dead letter's message, if decoding fails
         try:
             message = Serialization.decode(wire, self.resolve_payload)
             if not isinstance(to, str):
                 raise LookupError("frame has no recipient")
+            if isinstance(message, SystemMessage):
+                # to the recipient's cell; a stopped or unknown local path is an
+                # EmptyLocalActorRef, which answers a Watch, as Pekko's
+                recipient = self.resolve_payload(to)
+                if isinstance(recipient, RemoteRef):
+                    raise LookupError(f"{to} is not on this node")
+                # the recipient by the name the sender used, path#uid or plain
+                name = EmptyLocalActorRef[Any](self.system, *split_uid(to))
+                send_system_message(recipient, message, name)
+                return
             target = self.resolve(to)
             if isinstance(target, RemoteRef):
                 raise LookupError(f"{to} is not on this node")

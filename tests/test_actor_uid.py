@@ -3,11 +3,22 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
-from ohra import ActorContext, ActorRef, ActorSystem, Behavior, Behaviors, SupervisorStrategy
+from ohra import (
+    ActorContext,
+    ActorRef,
+    ActorSystem,
+    Behavior,
+    Behaviors,
+    Signal,
+    SupervisorStrategy,
+    Terminated,
+)
 from ohra.remote import RemoteRef
 from ohra.testkit import ActorTestKit, TestProbe
 from tests.util import eventually, free_port
@@ -91,6 +102,29 @@ async def test_a_local_ref_equals_a_dead_letter_ref_with_its_path_and_uid():
         assert hash(x) == hash(same)
         assert x != EmptyLocalActorRef(kit.system, x.path, x.uid + 1)
         assert x != EmptyLocalActorRef(kit.system, x.path)
+
+
+async def test_a_watch_of_a_ref_to_no_actor_reports_it_never_existed():
+    from ohra.remote.remoting import EmptyLocalActorRef
+    from ohra.signals import existence_confirmed
+
+    got: asyncio.Future[Terminated] = asyncio.get_running_loop().create_future()
+    async with ActorTestKit() as kit:
+        nobody = EmptyLocalActorRef[Any](kit.system, f"{kit.system.path}/nobody", 7)
+
+        @Behaviors.setup
+        def watcher(ctx: ActorContext[object]) -> Behavior[object]:
+            ctx.watch(nobody)
+
+            def on_signal(_: ActorContext[object], sig: Signal) -> Behavior[object]:
+                if isinstance(sig, Terminated):
+                    got.set_result(sig)
+                return Behaviors.same
+
+            return Behaviors.receive_message(lambda _: Behaviors.same).receive_signal(on_signal)
+
+        kit.spawn(watcher, "watcher")
+        assert not existence_confirmed(await asyncio.wait_for(got, 1))
 
 
 async def test_ownerless_function_refs_compare_by_identity():

@@ -6,15 +6,17 @@ JSON: a dataclass is ``{"$type": manifest, ...fields}``, an ``ActorRef`` is ``{"
 scalars pass through, lists become lists, string-keyed dicts become objects. A dict with any
 other key becomes ``{"$map": [[key, value], ...]}``.
 
-A tuple, frozenset or set becomes a plain list where its static hint says what it is: a field
-annotated ``tuple[...]`` or ``frozenset[...]``, or an element, key or value of a container
-hinted so. Decoding rebuilds it from the hint, with every list in a decoded key or set element
-turned into a tuple so it hashes. Where no hint says so (a TypeVar, ``Any``, ``object``, the
-top-level value, the elements of an unparametrized container), the value says it itself:
-``{"$tuple": [...]}`` or ``{"$frozenset": [...]}``. So ``LWWRegister[A]`` with a tuple value
-round-trips equal and hashable. A field declared with ``transient()`` is not encoded and
-decodes to its default, as Pekko's ``delta``. Decoding needs no other type hints, so
-union-typed fields and nested messages work.
+A tuple, frozenset or set becomes a plain list where its static hint names its container and
+no other: a field annotated ``tuple[...]``, ``frozenset[...]`` or ``set[...]`` (or a union
+with exactly one collection in it), or an element or value of a container hinted so. Decoding
+rebuilds it from the hint. Everywhere else the value says it itself, as ``{"$tuple": [...]}``
+or ``{"$frozenset": [...]}``: under a TypeVar, ``Any``, ``object``, an alias, a NewType or an
+abc such as ``Sequence``, in a union of several collections, at the top level, and in a dict
+key. So ``LWWRegister[A]`` with a tuple value round-trips equal and hashable. A field declared
+with ``transient()`` is not encoded and decodes to its default, as Pekko's ``delta``, and a
+field outside ``__init__`` (``field(init=False)``) is not encoded and is computed again by the
+decoded instance. Decoding needs no other type hints, so union-typed fields and nested
+messages work.
 """
 
 from __future__ import annotations
@@ -112,16 +114,13 @@ class Serialization:
             raise SerializationError(f"unknown manifest {manifest!r}")
         klass = _registry[manifest]
         hints = _class_hints(klass)
+        computed = {f.name for f in dataclasses.fields(klass) if not f.init}
         kwargs: dict[str, object] = {}
         for k, v in data.items():
-            if k == "$type":
+            if k == "$type" or k in computed:  # an older node sent what the instance computes
                 continue
             kwargs[k] = _rebuild(Serialization.decode(v, resolve), hints.get(k))
         return klass(**kwargs)
-
-
-# A field whose annotation cannot be evaluated: it encodes as it did before hints were read.
-_UNKNOWN: Any = object()
 
 
 def canonical_json(value: Json) -> str:
@@ -133,7 +132,7 @@ def _encode(
     value: object, ref_path: Callable[[ActorRef[Any]], str], hint: Any, canonical: bool
 ) -> Json:
     """``hint`` is the static type of the position ``value`` sits in: a field's annotation, or
-    the element, key or value type of a hinted container. ``None`` is a position with no hint."""
+    the element or value type of a hinted container. ``None`` is a position with no hint."""
     if value is None or isinstance(value, bool | int | float | str):
         return value
     if isinstance(value, ActorRef):
@@ -146,24 +145,28 @@ def _encode(
         return {"$ref": ref_path(cast(ActorRef[Any], value))}
     if isinstance(value, list | tuple | frozenset | set):
         elements = list(cast(Iterable[object], value))
+        kind = _collection_kind(hint)
+        # the hint names this container and no other: the decoder rebuilds it from the hint
+        pinned = kind is not None and isinstance(value, _pinned_by(kind))
+        hints = _element_hints(kind, len(elements)) if pinned else [None] * len(elements)
         encoded_list: list[Json] = [
-            _encode(v, ref_path, h, canonical)
-            for v, h in zip(elements, _element_hints(hint, len(elements)), strict=True)
+            _encode(v, ref_path, h, canonical) for v, h in zip(elements, hints, strict=True)
         ]
         if canonical and isinstance(value, frozenset | set):
             encoded_list.sort(key=canonical_json)
-        if isinstance(value, list) or not _loose(hint):
+        if isinstance(value, list) or pinned:
             return encoded_list
         # JSON has no tuples or sets: where no hint says so, the value says it
         return {"$tuple" if isinstance(value, tuple) else "$frozenset": encoded_list}
     if isinstance(value, dict):
         items = list(cast(dict[object, object], value).items())
-        kh, vh = _item_hints(hint)
+        vh = _value_hint(hint)
         # a reserved key as a JSON object would decode as a ref, a dataclass or a tag: use $map
         if all(isinstance(k, str) and k not in _RESERVED for k, _ in items):
             return {cast(str, k): _encode(v, ref_path, vh, canonical) for k, v in items}
         pairs: list[Json] = [
-            [_encode(k, ref_path, kh, canonical), _encode(v, ref_path, vh, canonical)]
+            # a key says what it is: decoding makes it hashable before any hint is read
+            [_encode(k, ref_path, None, canonical), _encode(v, ref_path, vh, canonical)]
             for k, v in items
         ]
         if canonical:
@@ -177,11 +180,10 @@ def _encode(
     hints = _class_hints(type(value))
     encoded: dict[str, Json] = {"$type": manifest}
     for f in dataclasses.fields(value):
-        if f.metadata.get("ohra.transient"):  # as Pekko's delta: never on the wire
+        # as Pekko's delta: never on the wire; and the decoded instance computes a non-init field
+        if f.metadata.get("ohra.transient") or not f.init:
             continue
-        encoded[f.name] = _encode(
-            getattr(value, f.name), ref_path, hints.get(f.name, _UNKNOWN), canonical
-        )
+        encoded[f.name] = _encode(getattr(value, f.name), ref_path, hints.get(f.name), canonical)
     return encoded
 
 
@@ -189,54 +191,56 @@ def _is_union(hint: Any) -> bool:
     return typing.get_origin(hint) in (types.UnionType, typing.Union)
 
 
+def _origin(hint: Any) -> Any:
+    return typing.get_origin(hint) or hint
+
+
 def _is_collection(hint: Any) -> bool:
-    return (hint if typing.get_origin(hint) is None else typing.get_origin(hint)) in (
-        list,
-        tuple,
-        frozenset,
-        set,
-    )
+    return _origin(hint) in (list, tuple, frozenset, set)
 
 
-def _loose(hint: Any) -> bool:
-    """A position whose static type does not say tuple or frozenset: a TypeVar, ``Any``,
-    ``object``, no hint at all, or a union of those with no collection in it."""
-    if hint is None or hint is Any or hint is object or isinstance(hint, typing.TypeVar):
-        return True
+def _collection_kind(hint: Any) -> Any:
+    """The one collection a hint names: the hint itself, or a union's only collection member.
+    ``None`` where it names none (a TypeVar, an alias, an abc) or several."""
+    if _is_union(hint):
+        members = [a for a in typing.get_args(hint) if _is_collection(a)]
+        return members[0] if len(members) == 1 else None
+    return hint if _is_collection(hint) else None
+
+
+def _element_hints(kind: Any, n: int) -> list[Any]:
+    """The hints of the elements of a collection hinted ``kind``; ``None`` where it gives none."""
+    args = typing.get_args(kind)
+    if _origin(kind) is tuple and args and not (len(args) == 2 and args[1] is Ellipsis):
+        return list(args) if len(args) == n else [None] * n
+    return [args[0] if args else None] * n
+
+
+def _pinned_by(kind: Any) -> type | tuple[type, ...]:
+    """The values a collection hint sends as a plain list: a set where a frozenset is declared
+    too, so equal values encode equal (the Replicator's digests); the decoder builds the hint's."""
+    origin = _origin(kind)
+    return (frozenset, set) if origin in (frozenset, set) else origin
+
+
+def _open(hint: Any) -> bool:
+    return hint is Any or hint is object or isinstance(hint, typing.TypeVar)
+
+
+def _dict_kind(hint: Any) -> Any:
+    """The one dict a hint names: the hint itself, or a union's only dict member when no other
+    member could be a dict too (a TypeVar, ``Any``, ``object``)."""
     if _is_union(hint):
         args = typing.get_args(hint)
-        return any(_loose(a) for a in args) and not any(_is_collection(a) for a in args)
-    return False
+        members = [a for a in args if _is_dict(a)]
+        return members[0] if len(members) == 1 and not any(_open(a) for a in args) else None
+    return hint if _is_dict(hint) else None
 
 
-def _element_hints(hint: Any, n: int) -> list[Any]:
-    """The hints of a collection's elements: ``None`` (no hint) only under a loose hint or a
-    bare container. A hint this cannot see through (an alias, a NewType, an abc such as
-    ``Sequence``) gives ``_UNKNOWN``, so the elements encode as before."""
-    if _loose(hint):
-        return [None] * n
-    if _is_union(hint):
-        hint = next((a for a in typing.get_args(hint) if _is_collection(a)), _UNKNOWN)
-    if hint is _UNKNOWN or not _is_collection(hint):
-        return [_UNKNOWN] * n
-    args = typing.get_args(hint)
-    if not args:
-        return [None] * n
-    if typing.get_origin(hint) is tuple and not (len(args) == 2 and args[1] is Ellipsis):
-        return list(args) if len(args) == n else [_UNKNOWN] * n
-    return [args[0]] * n
-
-
-def _item_hints(hint: Any) -> tuple[Any, Any]:
-    """The hints of a dict's keys and values, by the rules of ``_element_hints``."""
-    if _loose(hint):
-        return None, None
-    if _is_union(hint):
-        hint = next((a for a in typing.get_args(hint) if _is_dict(a)), _UNKNOWN)
-    if hint is _UNKNOWN or not _is_dict(hint):
-        return _UNKNOWN, _UNKNOWN
-    args = typing.get_args(hint)
-    return (args[0], args[1]) if len(args) == 2 else (None, None)
+def _value_hint(hint: Any) -> Any:
+    """The hint of a dict's values, from the dict the hint names."""
+    args = typing.get_args(_dict_kind(hint))
+    return args[1] if len(args) == 2 else None
 
 
 def _is_dict(hint: Any) -> bool:
@@ -264,7 +268,8 @@ def _hints_of(klass: type[Any]) -> dict[str, Any]:
                 p.__name__: p for c in klass.__mro__ for p in getattr(c, "__type_params__", ())
             }
             return typing.get_type_hints(klass, localns=params)
-    # a locally defined class whose annotations cannot be evaluated: no tuple rebuilding
+    # a locally defined class whose annotations cannot be evaluated: every tuple and set in it
+    # goes tagged
     except Exception:
         return {}
 
@@ -285,22 +290,31 @@ def _is_frozenset(hint: Any) -> bool:
 
 
 def _rebuild(value: object, hint: Any) -> object:
-    """JSON has no tuples: rebuild them where the field annotation says tuple, including inside
-    unions, lists and dict values, so a decoded message equals and hashes like the original."""
+    """JSON has no tuples or sets: rebuild them where the field annotation names them, inside
+    unions, lists and dict values too, so a decoded message equals and hashes like the original."""
     if hint is None:
         return value
     origin, args = typing.get_origin(hint), typing.get_args(hint)
     if origin in (types.UnionType, typing.Union):
-        candidates: list[Any] = [a for a in args if a is not type(None)]
+        member: Any = None
         if isinstance(value, list):
-            for a in candidates:
-                if _is_tuple(a) or _is_frozenset(a) or a is list or typing.get_origin(a) is list:
-                    return _rebuild(cast(list[object], value), a)
-        return cast(object, value)
+            # with several collections in the union, tuples and sets came tagged: a list is a list,
+            # and with no list member it came untagged from an older node, as the first collection
+            member = (
+                _collection_kind(hint)
+                or next((a for a in args if _origin(a) is list), None)
+                or next((a for a in args if _is_collection(a)), None)
+            )
+        elif isinstance(value, dict):
+            member = _dict_kind(hint)
+        value = cast(object, value)  # isinstance narrowed it to list[Unknown]
+        return value if member is None else _rebuild(value, member)
     if isinstance(value, list):
         items: list[object] = cast(list[object], value)
         if _is_frozenset(hint):
             return frozenset(_hashable(_rebuild(v, args[0]) if args else v) for v in items)
+        if _origin(hint) is set:
+            return {_hashable(_rebuild(v, args[0]) if args else v) for v in items}
         if _is_tuple(hint):
             if args and args[-1] is Ellipsis:
                 return tuple(_rebuild(v, args[0]) for v in items)

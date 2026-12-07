@@ -7,7 +7,7 @@ from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, NewType, Optional
+from typing import Any, NewType, Optional, cast
 
 import pytest
 
@@ -293,15 +293,118 @@ class Opaque:
     dq: Optional[deque[tuple[int, int]]]  # a list sent where a deque is declared
 
 
-def test_hints_that_hide_their_container_encode_as_before():
-    # an alias, a NewType or an abc does not say "no hint": its inner tuples stay plain lists
-    value = Opaque([(1, 2)], [[(3, 4)]], Legs((("a", 1),)), [(5, 6)], [(7, 8)], [(9, 10)])
-    assert Serialization.encode(value, path) == {
-        "$type": "Opaque",
-        "grid": [[1, 2]],
-        "grids": [[[3, 4]]],
-        "legs": [["a", 1]],
-        "seq": [[5, 6]],
-        "it": [[7, 8]],
-        "dq": [[9, 10]],
-    }
+def test_tuples_under_hints_that_hide_their_container_round_trip():
+    # an alias, a NewType or an abc does not say which container: the value says it itself
+    value = Opaque([(1, 2)], [[(3, 4)]], Legs((("a", 1),)), ((5, 6),), [(7, 8)], [(9, 10)])
+    assert rt(value) == value
+
+
+@remotable
+@dataclass(frozen=True)
+class MaybeMap:
+    m: dict[str, tuple[int, int]] | None
+
+
+def test_a_dict_inside_a_union_rebuilds_its_values():
+    value = MaybeMap({"a": (1, 2)})
+    assert rt(value) == value
+
+
+@remotable
+@dataclass(frozen=True)
+class SetKeys:
+    by_set: dict[frozenset[str], int]
+    by_pair: dict[tuple[frozenset[str], int], str]
+
+
+def test_frozenset_keys_round_trip_as_frozensets():
+    value = SetKeys({frozenset({"a", "b"}): 1}, {(frozenset({"c"}), 2): "x"})
+    assert rt(value) == value
+
+
+@remotable
+@dataclass(frozen=True)
+class AnyCollection:
+    xs: tuple[int, ...] | frozenset[int] | list[int]
+
+
+@pytest.mark.parametrize("xs", [(1, 2), frozenset({1, 2}), [1, 2]])
+def test_a_union_of_collections_keeps_each_kind(xs: Any):
+    value = AnyCollection(xs)
+    decoded = rt(value)
+    assert decoded == value and type(cast(AnyCollection, decoded).xs) is type(xs)
+
+
+@remotable
+@dataclass(frozen=True)
+class WithSet:
+    s: set[int]
+
+
+def test_a_set_field_round_trips_as_a_set():
+    decoded = cast(WithSet, rt(WithSet({1, 2})))
+    assert decoded.s == {1, 2} and type(decoded.s) is set
+
+
+@remotable
+@dataclass(frozen=True)
+class Derived:
+    n: int
+    double: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "double", self.n * 2)
+
+
+def test_a_field_outside_init_is_recomputed_on_decode():
+    assert rt(Derived(3)) == Derived(3)
+
+
+@remotable
+@dataclass(frozen=True)
+class FrozenInts:
+    s: frozenset[int]
+
+
+def test_a_set_where_a_frozenset_is_declared_encodes_as_the_frozenset_would():
+    as_set = FrozenInts(cast(frozenset[int], {2, 1}))
+    as_frozen = FrozenInts(frozenset({1, 2}))
+    assert Serialization.encode(as_set, path, canonical=True) == Serialization.encode(
+        as_frozen, path, canonical=True
+    )
+    assert rt(as_set) == as_frozen
+
+
+@remotable
+@dataclass(frozen=True)
+class DictOrAny[T]:  # not A: this module has a class A, which the hint would name
+    v: T | dict[str, tuple[int, ...]]
+
+
+@remotable
+@dataclass(frozen=True)
+class TwoDicts:
+    v: dict[str, tuple[int, int]] | dict[str, list[int]]
+
+
+def test_a_dict_in_a_union_that_names_no_single_dict_keeps_its_lists():
+    assert rt(DictOrAny[Any]({"a": [1, 2]})) == DictOrAny[Any]({"a": [1, 2]})
+    assert rt(TwoDicts({"a": [1, 2]})) == TwoDicts({"a": [1, 2]})
+
+
+@remotable
+@dataclass(frozen=True)
+class TupleOrSet:
+    v: tuple[int, ...] | frozenset[int]
+
+
+def test_an_untagged_list_from_an_older_node_under_several_collections_is_the_first():
+    # an older node sent a tuple under this union as a plain list
+    decoded = Serialization.decode({"$type": "TupleOrSet", "v": [1, 2]}, _never)
+    assert decoded == TupleOrSet((1, 2))
+
+
+def test_a_non_init_field_from_an_older_node_is_ignored():
+    # an older node encoded the field the decoded instance computes
+    decoded = Serialization.decode({"$type": "Derived", "n": 3, "double": 6}, _never)
+    assert decoded == Derived(3)

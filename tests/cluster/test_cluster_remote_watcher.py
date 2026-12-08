@@ -179,9 +179,12 @@ async def test_a_member_that_left_is_quarantined_after_quarantine_removed_node_a
         assert association(a, b).state.quarantined_but_harmless(b_uid)
 
 
-async def test_a_new_incarnation_quarantines_the_old_one_at_once():
+async def test_a_new_incarnation_quarantines_the_old_one_at_once(
+    caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.INFO, logger="ohra")
     async with AsyncExitStack() as stack:
-        (a, b, _), (_, pb, pc) = await members(stack, 3, quarantine_removed_node_after=30)
+        (a, b, c), (_, pb, pc) = await members(stack, 3, quarantine_removed_node_after=30)
         b_uid = Cluster(b).self_unique_address.uid
         Cluster(b).manager.tell(Leave(address(pb)))
         await eventually(
@@ -194,11 +197,20 @@ async def test_a_new_incarnation_quarantines_the_old_one_at_once():
         # a never hears from that port again, so its association keeps b's uid: b's shutdown
         # flush does not quarantine it, and b2's handshake never completes with a
         partition(a, {pb})
-        await eventually(lambda: all_up(a, 2), timeout=5)
+        # c too: a c that still holds b as exiting refuses b2's join until b is removed, as
+        # Pekko's does, and b2 joins only on a retry
+        await eventually(lambda: all_up(a, 2) and all_up(c, 2), timeout=5)
         await asyncio.wait_for(b.when_terminated(), timeout=5)
         await stack.enter_async_context(member(pb, [pc], quarantine_removed_node_after=30))
         await eventually(lambda: association(a, b).state.is_quarantined(b_uid), timeout=5)
         assert association(a, b).state.quarantined_but_harmless(b_uid)
+        # a's own record: c logs the same reason when it ignores the quarantine (b2's uid is
+        # current there), and may log b_uid's association stopped for another reason
+        assert any(
+            f"having UID [{b_uid}] has been stopped" in r.getMessage()
+            and r.getMessage().endswith("Reason: Cluster member removed, new incarnation joined")
+            for r in caplog.records
+        )
 
 
 async def test_watching_a_removed_member_terminates_at_once():

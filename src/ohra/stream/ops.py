@@ -14,9 +14,9 @@ if TYPE_CHECKING:
     from ..behavior import Behavior
     from ..context import ActorContext
     from ..ref import ActorRef
-    from ..remote.remoting import RemoteRef
     from ..scheduler import Cancellable
     from ..signals import Signal
+    from ..system import ActorSystem
     from .dsl import Done, Source, _Ctx  # pyright: ignore[reportPrivateUsage]
 
 
@@ -59,15 +59,29 @@ class FailsEagerly(Protocol):
 
 
 def watch_ref(ref: ActorRef[Any], on_terminated: Callable[[], None]) -> Callable[[], None]:
-    """Run ``on_terminated`` once when ``ref`` stops (on the next loop step if it already has);
-    return the unwatch. A local actor is watched through its ``done``; a remote ref through an
-    anonymous ``/system`` child, Pekko's stage actor, which needs the remote watcher running.
-    Any other ref is not watched."""
+    """Run ``on_terminated`` once when ``ref`` stops (soon after, if it already has); return the
+    unwatch. A local actor is watched through its ``done``; a function ref (a message adapter,
+    another stream's stage actor), which can stop before its owner, and a remote ref through an
+    anonymous ``/system`` child, Pekko's stage actor. A function ref of a system that is
+    stopping stops with it, so ``on_terminated`` runs on the next loop step. A remote ref is
+    watched only while the remote watcher runs and the system is not stopping: the remote actor
+    lives on, so no ``Terminated`` is due. Any other ref is not watched."""
     from ..cell import _cell_of, is_local_actor  # pyright: ignore[reportPrivateUsage]
+    from ..ref import FunctionRef
     from ..remote.remoting import RemoteRef
 
     if isinstance(ref, RemoteRef):
-        return _watch_remote(ref, on_terminated)
+        remoting = ref._remoting  # pyright: ignore[reportPrivateUsage]
+        # without the remote watcher a watch only logs Pekko's warning: no Terminated would come
+        if remoting.remote_watcher is None:
+            return lambda: None
+        return _watch_with_actor(ref, remoting.system, on_terminated)
+    if isinstance(ref, FunctionRef) and ref.owner is not None:
+        system = ref.owner.system
+        if system._system_root.stopping:  # pyright: ignore[reportPrivateUsage]
+            # it stops with its system, or has: no watcher can be spawned to see it
+            return asyncio.get_running_loop().call_soon(on_terminated).cancel
+        return _watch_with_actor(ref, system, on_terminated)
     if not is_local_actor(ref):
         return lambda: None
     done = _cell_of(ref).done
@@ -82,7 +96,9 @@ def watch_ref(ref: ActorRef[Any], on_terminated: Callable[[], None]) -> Callable
     return unwatch
 
 
-def _watch_remote(ref: RemoteRef[Any], on_terminated: Callable[[], None]) -> Callable[[], None]:
+def _watch_with_actor(
+    ref: ActorRef[Any], system: ActorSystem[Any], on_terminated: Callable[[], None]
+) -> Callable[[], None]:
     from ..behavior import Behaviors
     from ..signals import Terminated
 
@@ -98,10 +114,8 @@ def _watch_remote(ref: RemoteRef[Any], on_terminated: Callable[[], None]) -> Cal
 
         return Behaviors.receive_message(lambda _: Behaviors.same).receive_signal(on_signal)
 
-    system = ref._remoting.system  # pyright: ignore[reportPrivateUsage]
     root = system._system_root  # pyright: ignore[reportPrivateUsage]
-    # without the remote watcher a watch only logs Pekko's warning: no Terminated would come
-    if root.stopping or ref._remoting.remote_watcher is None:  # pyright: ignore[reportPrivateUsage]
+    if root.stopping:
         return lambda: None
     cell = root.spawn_child(watcher, None, None)
     return lambda: root.stop_child(cell.ref)  # a child that already stopped is ignored

@@ -106,6 +106,13 @@ class _DeathNotify:
 
 
 @dataclass(frozen=True, slots=True)
+class _RemoveFunctionRef:
+    """Pekko's ``removeFunctionRef``: ``ref``, one of this actor's function refs, stops."""
+
+    ref: FunctionRef[Any]
+
+
+@dataclass(frozen=True, slots=True)
 class _Adapted:
     thunk: Callable[[], object]  # returns the message, or _DROP to skip it
     sent: object  # what was told to the adapter or timer: a dead letter carries it
@@ -293,7 +300,8 @@ class ActorCell[T]:
         loop = asyncio.get_running_loop()
         self.done: asyncio.Future[None] = loop.create_future()
         self.children: dict[str, ActorCell[Any]] = {}
-        # Pekko's functionRefs: message adapters, children of this actor that live as long as it
+        # Pekko's functionRefs: message adapters and stage actors, children of this actor that live
+        # until it stops or removes them
         self.function_refs: dict[str, FunctionRef[Any]] = {}
         self._function_ref_names = itertools.count()
         # Pekko's DeathWatch: what this actor watches, by ref, with its termination message
@@ -387,7 +395,10 @@ class ActorCell[T]:
         if self.terminated:
             if isinstance(msg, _Watch):  # watching a dead actor: notify right away
                 note = self._death_notify(msg.watchee)
-                notify_watcher(msg.watcher, replace(note, existence_confirmed=False))
+                # a stopped FunctionRef confirms it existed (Pekko's addWatcher); a dead actor
+                # does not (Pekko's DeadLetterMailbox)
+                confirmed = isinstance(msg.watchee, FunctionRef)
+                notify_watcher(msg.watcher, replace(note, existence_confirmed=confirmed))
             return
         if self._sys is None:
             self._sys = deque()
@@ -429,7 +440,7 @@ class ActorCell[T]:
 
     def add_function_ref(self, fn: Callable[[Any], None], name: str = "") -> FunctionRef[Any]:
         """Pekko's ``Children.addFunctionRef``: a ref at ``<path>/$$<n>`` (``$$<n>-<name>``) with
-        a uid of its own, resolvable by path, that lives as long as this actor."""
+        a uid of its own, resolvable by path, that lives until this actor stops or removes it."""
         n = next(self._function_ref_names)
         child_name = f"$${n}-{name}" if name else f"$${n}"
         ref: FunctionRef[Any] = FunctionRef(
@@ -437,6 +448,13 @@ class ActorCell[T]:
         )
         self.function_refs[child_name] = ref
         return ref
+
+    def remove_function_ref(self, ref: FunctionRef[Any]) -> None:
+        """Pekko's ``Children.removeFunctionRef``: ``ref`` stops, its watchers get ``Terminated``
+        and a later watch is answered at once, as Pekko's ``FunctionRef.stop``. A system message,
+        so a watch sent before it is answered after it."""
+        ref.stop()
+        self.send_sys(_RemoveFunctionRef(ref))
 
     def stop_child(self, ref: ActorRef[Any], after_pending: bool = False) -> None:
         cell = _cell_of(ref)
@@ -559,6 +577,28 @@ class ActorCell[T]:
                 )
         self._maintain_address_terminated_subscription()
 
+    def _function_ref(self, ref: ActorRef[Any]) -> FunctionRef[Any] | None:
+        """The function ref of this actor named as ``ref``'s last path element: a stream
+        supervisor owns one per live ``ActorSource``, so a lookup, not a scan."""
+        return self.function_refs.get(ref.path.rsplit("/", 1)[1])
+
+    def _stop_function_ref(self, ref: FunctionRef[Any]) -> None:
+        """Pekko's ``FunctionRef.stop``: its watchers are told, the remote ones first."""
+        del self.function_refs[ref.path.rsplit("/", 1)[1]]
+        watchers = self.watched_by.pop(ref, set())
+        self._tell_watchers(ref, watchers)
+        if not all(isinstance(w, ActorCell) for w in watchers):
+            self._maintain_address_terminated_subscription()
+
+    def _tell_watchers(self, watchee: ActorRef[Any], watchers: set[Watcher]) -> None:
+        """Pekko's ``sendTerminated``: ``watchee`` stopped; its remote watchers are told first,
+        then the local ones."""
+        note = self._death_notify(watchee)
+        for local in (False, True):
+            for w in watchers:
+                if isinstance(w, ActorCell) == local:
+                    notify_watcher(w, note)
+
     def _death_notify(self, ref: ActorRef[Any]) -> _DeathNotify:
         """The notification for ``ref``, this actor's own ref or one of its function refs."""
         if ref is self.ref:
@@ -636,10 +676,13 @@ class ActorCell[T]:
                 self._behavior = _STOPPED
             case _Watch(watcher, watchee):
                 # Pekko's addWatcher: the watchee is this actor or one of its function refs
-                if watchee == self.ref or watchee in self.function_refs.values():
+                if watchee == self.ref or self._function_ref(watchee) == watchee:
                     self.watched_by.setdefault(watchee, set()).add(watcher)
                     if not isinstance(watcher, ActorCell):
                         self._maintain_address_terminated_subscription()
+                elif isinstance(watchee, FunctionRef) and watchee.owner is self:
+                    # a removed function ref: Pekko's FunctionRef.addWatcher once it has stopped
+                    notify_watcher(watcher, self._death_notify(watchee))
                 else:
                     self.log.warning(
                         "BUG: illegal Watch(%s,%s) for %s", watchee, watcher, self.ref
@@ -652,6 +695,9 @@ class ActorCell[T]:
                         del self.watched_by[watchee]
                 if not isinstance(watcher, ActorCell):
                     self._maintain_address_terminated_subscription()
+            case _RemoveFunctionRef(ref):
+                if self._function_ref(ref) is ref:
+                    self._stop_function_ref(ref)
             case AddressTerminated(address):
                 self._address_terminated(address)
             case _DeathNotify(ref, cell, failure):
@@ -983,19 +1029,16 @@ class ActorCell[T]:
         if backing_off is not None and backing_off.stash is not None:
             self._dead_letters(backing_off.stash)  # messages stashed during a backoff
         self._dead_letters(self._user)
+        for function_ref in self.function_refs.values():
+            function_ref.stop(self.ref)  # Pekko's stopFunctionRefs: later tells are dead letters
         self.function_refs.clear()
         self._unwatch_watched()
-        # Pekko's tellWatchersWeDied: the remote watchers first, then the local ones
+        # Pekko's stopFunctionRefs, then tellWatchersWeDied: each function ref's watchers before
+        # this actor's own, so a watcher of both forgets the function ref first
         for watchee, watchers in self.watched_by.items():
-            note = self._death_notify(watchee)
-            for w in watchers:
-                if not isinstance(w, ActorCell):
-                    notify_watcher(w, note)
-        for watchee, watchers in self.watched_by.items():
-            note = self._death_notify(watchee)
-            for w in watchers:
-                if isinstance(w, ActorCell):
-                    w.send_sys(note)
+            if watchee != self.ref:
+                self._tell_watchers(watchee, watchers)
+        self._tell_watchers(self.ref, self.watched_by.get(self.ref, set()))
         if self.parent is not None and self.parent not in self.watched_by.get(self.ref, ()):
             self.parent.send_sys(self._death_notify(self.ref))
         self.system.address_terminated_topic.unsubscribe(self)
@@ -1076,18 +1119,21 @@ def send_system_message(
 def _cell_of(ref: ActorRef[Any]) -> ActorCell[Any]:
     if isinstance(ref, LocalRef):
         return ref._cell  # pyright: ignore[reportPrivateUsage]
-    # a message adapter: watch its actor
+    # a function ref (a message adapter, a stage actor): its actor keeps its watchers
     if isinstance(ref, FunctionRef) and ref.owner is not None:
         return ref.owner
     raise TypeError(f"{ref!r} is not a local actor")
 
 
 def is_local_actor(ref: ActorRef[Any]) -> bool:
-    """True for a ref that can be watched: a local actor, or a message adapter of one."""
+    """True for a ref that can be watched: a local actor, or a function ref of one."""
     return isinstance(ref, LocalRef) or (isinstance(ref, FunctionRef) and ref.owner is not None)
 
 
 def watched_ref(ref: ActorRef[Any]) -> ActorRef[Any] | None:
-    """The actor a watch of ``ref`` watches: its own, or a message adapter's owner. None for a ref
-    that is not a local actor."""
+    """What a watch of ``ref`` watches, and what its ``Terminated`` names: an actor's own ref, or
+    a function ref itself, as in Pekko (a stage actor stops before its owner does; a message
+    adapter is told when its actor stops). None for a ref that is not a local actor."""
+    if isinstance(ref, FunctionRef):
+        return cast(ActorRef[Any], ref) if ref.owner is not None else None
     return _cell_of(ref).ref if is_local_actor(ref) else None

@@ -8,7 +8,8 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from ohra.behavior import Behaviors
+from ohra.behavior import Behavior, Behaviors
+from ohra.context import ActorContext
 from ohra.cluster import ClusterSettings
 from ohra.cluster.ddata import (
     DistributedData,
@@ -191,6 +192,36 @@ async def test_a_terminated_subscriber_is_removed():
         probe.stop()
         # the Replicator is notified of the stop with the watcher, before the Update below
         await watcher.expect_terminated(probe.ref)
+
+        await update_counter(node, key, 1)
+        node.replicator.tell(Replicator.FlushChanges())
+        await manual.expect_no_message_for(NOTIFY, dead)
+
+
+async def test_a_message_adapter_subscriber_is_removed_when_its_actor_stops():
+    async with manual_node() as (node, manual):
+        key = GCounterKey("A")
+        await update_counter(node, key, 1)
+        subscribed: TestProbe[str] = node.probe()
+
+        @Behaviors.setup
+        def subscriber(ctx: ActorContext[object]) -> Behavior[object]:
+            adapter = ctx.message_adapter(lambda changed: changed)
+            node.replicator.tell(Replicator.Subscribe(key, adapter))
+            subscribed.ref.tell("subscribed")
+            return Behaviors.ignore
+
+        root = node.system._root  # pyright: ignore[reportPrivateUsage]
+        actor = root.spawn_child(subscriber, None, None).ref
+        await subscribed.expect_message("subscribed")
+        await manual.time_passes(NOTIFY)
+
+        dead: TestProbe[DeadLetter] = node.probe()
+        node.system.event_stream.tell(EventStream.Subscribe(DeadLetter, dead.ref))
+        watcher: TestProbe[Any] = node.probe()
+        root.stop_child(actor)
+        # the actor tells its adapter's watchers, the Replicator, before its own
+        await watcher.expect_terminated(actor)
 
         await update_counter(node, key, 1)
         node.replicator.tell(Replicator.FlushChanges())

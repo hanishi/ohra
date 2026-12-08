@@ -229,11 +229,6 @@ type _Msg = (
 )
 
 
-def _owner(ref: ActorRef[Any]) -> ActorRef[Any]:
-    """The actor a watch of ``ref`` watches (a message adapter's owner)."""
-    return watched_ref(ref) or ref
-
-
 def _entry_text(entry: Entry) -> str:
     return f"{entry.ref.path} @ {entry.system_uid}"
 
@@ -419,8 +414,8 @@ def _behavior(s: _Setup, state: State) -> Behavior[Any]:
             return not isinstance(ref, RemoteRef)  # hasLocalScope
 
         def in_use(actor: ActorRef[Any], st: State) -> bool:
-            return any(_owner(r) == actor for r in st.services_per_actor) or any(
-                _owner(r) == actor for subs in st.subscriptions.values() for r in subs
+            return actor in st.services_per_actor or any(
+                actor in subs for subs in st.subscriptions.values()
             )
 
         match cast(_Msg, msg):
@@ -523,10 +518,10 @@ def _behavior(s: _Setup, state: State) -> Behavior[Any]:
             ):  # SubscriberTerminated 428, LocalServiceActorTerminated 431
                 new_state = state
                 for subscriber in {r for subs in state.subscriptions.values() for r in subs}:
-                    if _owner(subscriber) == actor:
+                    if subscriber == actor:
                         new_state = new_state.remove_subscriber(subscriber)
                 # could be empty if there was a race between termination and unregistration
-                for instance in [r for r in state.services_per_actor if _owner(r) == actor]:
+                for instance in [r for r in state.services_per_actor if r == actor]:
                     keys = state.services_per_actor[instance]
                     entry = Entry(instance, s.self_system_uid)
                     if debug:

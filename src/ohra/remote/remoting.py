@@ -409,9 +409,10 @@ class Remoting:
     def ref_path(self, ref: ActorRef[Any]) -> str:
         """The path another node can send to: a local or remote ref's own path, else a temp path
         here."""
+        # a function ref with an owner (an adapter, a stage actor) travels as its own path
         if (
             isinstance(ref, LocalRef | RemoteRef | EmptyLocalActorRef)
-            or (isinstance(ref, FunctionRef) and ref.owner is not None)  # a message adapter
+            or (isinstance(ref, FunctionRef) and ref.owner is not None)
             or ref is self.system
             or ref is self.system.ignore_ref
         ):

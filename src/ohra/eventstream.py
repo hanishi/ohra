@@ -126,14 +126,11 @@ def is_suppressed(msg: object, dead_letter: bool = False) -> bool:
 
 
 def _watched(ref: ActorRef[Any]) -> ActorRef[Any] | None:
-    """The actor whose Terminated ends this subscription: the ref's own, or a message adapter's
-    owner. None for a ref that is not a local actor, which is never watched."""
-    from .cell import _cell_of  # pyright: ignore[reportPrivateUsage]
+    """What a watch ending this subscription watches: the actor's ref, or a function ref itself.
+    None for a ref that is not a local actor, which is never watched."""
+    from .cell import watched_ref  # cell imports this module
 
-    try:
-        return _cell_of(ref).ref
-    except TypeError:
-        return None
+    return watched_ref(ref)
 
 
 def event_stream(

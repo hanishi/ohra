@@ -5,26 +5,28 @@ A ``Source`` whose materialized value is a ref that actors tell; each run materi
 Elements are buffered up to ``buffer_size`` and the overflow strategy decides what a full buffer
 does. A message matched by ``completion_matcher`` completes the stream once the buffer is drained;
 one matched by ``failure_matcher`` fails it at once, ahead of buffered elements. Once the stream
-has completed, failed or been cancelled, tells are dead letters."""
+has completed, failed or been cancelled, tells are dead letters.
+
+The ref is Pekko's stage actor: a function ref of the stream supervisor, at
+``/system/Materializers/StreamSupervisor/$$<n>-actorRefSource``. It stops when the stage
+ends, so a watcher gets ``Terminated``."""
 
 from __future__ import annotations
 
 import asyncio
-import itertools
 import logging
 from collections import deque
 from collections.abc import Callable
 from enum import Enum
 from typing import TYPE_CHECKING, Self
 
-from ..ref import ActorRef
+from ..ref import ActorRef, FunctionRef
 from .dsl import Source
+from .materializer import stream_supervisor
 
 if TYPE_CHECKING:
     from .dsl import _Ctx  # pyright: ignore[reportPrivateUsage]
 
-_ids = itertools.count()
-_dead_letters = logging.getLogger("ohra.dead_letters")
 _log = logging.getLogger(__name__)
 
 
@@ -41,21 +43,6 @@ class OverflowStrategy(Enum):
 
 class BufferOverflowError(Exception):
     """Fails the stream when the buffer overflows under ``OverflowStrategy.fail``."""
-
-
-class _SourceRef[T](ActorRef[T]):
-    __slots__ = ("_path", "_source")
-
-    def __init__(self, source: _ActorRefSource[T], path: str) -> None:
-        self._source = source
-        self._path = path
-
-    @property
-    def path(self) -> str:
-        return self._path
-
-    def tell(self, msg: T) -> None:
-        self._source._receive(msg)  # pyright: ignore[reportPrivateUsage]
 
 
 class ActorSource:
@@ -106,7 +93,14 @@ class _ActorRefSource[T]:
         self._stopped = False
         self._waiter: asyncio.Future[None] | None = None
         self._failure_listeners: list[Callable[[BaseException], None]] = []
-        self.ref: ActorRef[T] = _SourceRef(self, f"/temp/$source-{next(_ids)}")
+        self._supervisor = stream_supervisor(ctx.system)
+        # Pekko's getEagerStageActor: a function ref of the stream supervisor
+        # named as Pekko's, after the stage's default name
+        self._stage_actor: FunctionRef[T] = self._supervisor.add_function_ref(
+            self._receive, "actorRefSource"
+        )
+        self._stage_actor_stopped = False
+        self.ref: ActorRef[T] = self._stage_actor
         ctx.on_abort(self.cancel)  # the run stopped under the stream, perhaps before a pull
 
     def cancel(self) -> None:
@@ -115,6 +109,14 @@ class _ActorRefSource[T]:
         self._stopped = True
         self._buffer.clear()
         self._wake()
+        self._stop_stage_actor()
+
+    def _stop_stage_actor(self) -> None:
+        """Pekko's ``StageActor.stop`` after the stage stops: its watchers get ``Terminated``.
+        From then on tells are dead letters."""
+        if not self._stage_actor_stopped:
+            self._stage_actor_stopped = True
+            self._supervisor.remove_function_ref(self._stage_actor)
 
     async def aclose(self) -> None:
         self.cancel()
@@ -132,8 +134,11 @@ class _ActorRefSource[T]:
             if self._failure is not None:  # every later pull too: no signal after a terminal one
                 raise self._failure
             if self._buffer:
-                return self._buffer.popleft()
-            if self._completing or self._stopped:
+                element = self._buffer.popleft()
+                if self._completing and not self._buffer:  # Pekko completes the stage here
+                    self._stop_stage_actor()
+                return element
+            if self._completing or self._stopped:  # the stage actor stopped as it got here
                 raise StopAsyncIteration
             self._waiter = asyncio.get_running_loop().create_future()
             try:
@@ -142,9 +147,7 @@ class _ActorRefSource[T]:
                 self._waiter = None
 
     def _receive(self, msg: T) -> None:
-        if self._stopped or self._completing and not self._buffer:
-            _dead_letters.debug("dead letter to %s (source ended): %r", self.ref.path, msg)
-            return
+        # once the stage has ended its stage actor is stopped: tells no longer reach here
         try:  # a matcher that raises fails the source, as in Pekko, not the actor telling it
             failure = self._failure_matcher(msg)
             completes = failure is None and self._completion_matcher(msg)
@@ -156,6 +159,8 @@ class _ActorRefSource[T]:
         elif completes:
             self._completing = True
             self._wake()
+            if not self._buffer:  # Pekko's completeStage at once: nothing left to drain
+                self._stop_stage_actor()
         elif self._completing:
             _log.warning(
                 "Dropping element because the source is completing, only draining already "
@@ -208,6 +213,7 @@ class _ActorRefSource[T]:
         self._stopped = True
         self._buffer.clear()
         self._wake()
+        self._stop_stage_actor()
         for listener in self._failure_listeners:
             listener(failure)
 

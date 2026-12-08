@@ -283,6 +283,8 @@ An instance learns of the others, itself included, only when the receptionist li
 
 On a cluster node the receptionist is replicated, so the instances on every node see each other: start the topic under the same name on each node. A published message crosses nodes as it is, so its type must be `@remotable`. One that cannot be sent is logged as an error ("Failed to serialize message") and dropped for the other nodes, and for any subscriber on another node, as Apache Pekko's remoting does; one over the 16 MiB frame is also published as `Dropped`. The subscribers on its own node still get it. An `Unsubscribe` or a stopped subscriber takes effect on its own node at once, and on the other nodes when the receptionist's change reaches them.
 
+`PubSub.source` and `PubSub.sink` stream from and into a topic ([chapter 13](13-streams.md#the-actor-stages)).
+
 ### Coordinated shutdown
 
 `terminate()` does not just stop the guardian. It runs Pekko's twelve phases in order, each with a timeout, and each layer adds its tasks to the phase where it belongs:

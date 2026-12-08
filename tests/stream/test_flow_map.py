@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import warnings
 
 import pytest
 
@@ -49,6 +51,29 @@ async def test_flow_to_keeps_the_flow_value():
     async with ActorTestKit() as kit:
         sink = Flow.of(int).map_materialized_value(lambda _: "flow").to(Sink.seq())
         assert Source.single(1).run_with(sink, kit.system) == "flow"
+
+
+async def test_sink_map_materialized_value():
+    async with ActorTestKit() as kit:
+        seq: Sink[int, asyncio.Future[list[int]]] = Sink.seq()
+        sink = seq.map_materialized_value(lambda f: ("sink", f))
+        tag, result = Source.single(1).run_with(sink, kit.system)
+        assert tag == "sink"
+        assert await result == [1]
+
+
+async def test_sink_map_materialized_value_raising_fails_the_run():
+    def boom(_: object) -> str:
+        raise RuntimeError("boom")
+
+    async with ActorTestKit() as kit:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(RuntimeError, match="boom"):
+                seq: Sink[int, asyncio.Future[list[int]]] = Sink.seq()
+                Source.single(1).run_with(seq.map_materialized_value(boom), kit.system)
+            gc.collect()  # a sink coroutine left unawaited would warn here
+        assert not [w for w in caught if "never awaited" in str(w.message)]
 
 
 async def test_to_mat_keep_both():

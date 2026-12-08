@@ -559,6 +559,21 @@ class Sink(Generic[_In_contra, _Mat_co]):
     def __init__(self, build: _SinkBuild[_In_contra, _Mat_co]) -> None:
         self._build: Final = build
 
+    def map_materialized_value[M2](self, f: Callable[[_Mat_co], M2]) -> Sink[_In_contra, M2]:
+        build = self._build
+
+        def mapped(
+            upstream: AsyncIterator[_In_contra], ctx: _Ctx
+        ) -> tuple[Coroutine[Any, Any, None], M2]:
+            drive, mat = build(upstream, ctx)
+            try:
+                return drive, f(mat)
+            except BaseException:
+                drive.close()  # never started: it must not warn "never awaited"
+                raise
+
+        return Sink(mapped)
+
     @staticmethod
     def foreach[T](f: Callable[[T], None]) -> Sink[T, asyncio.Future[Done]]:
         async def consume(up: AsyncIterator[T]) -> Done:

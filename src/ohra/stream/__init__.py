@@ -18,6 +18,7 @@ from .dsl import (
 )
 from .kill_switch import KillSwitches, UniqueKillSwitch
 from .materializer import Materializer
+from .pubsub import PubSub
 from .queue import QueueOfferResult, SinkQueue, SourceQueue
 
 __all__ = [
@@ -35,6 +36,7 @@ __all__ = [
     "Materializer",
     "NotUsed",
     "OverflowStrategy",
+    "PubSub",
     "QueueOfferResult",
     "RunnableGraph",
     "Sink",

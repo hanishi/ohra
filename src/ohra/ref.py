@@ -141,11 +141,12 @@ class PromiseRef[T](ActorRef[T]):
 
 
 class FunctionRef[T](ActorRef[T]):
-    """A ref that runs a callback on tell. A message adapter is one, Pekko's function ref child:
-    ``owner`` is its actor, it has a path and uid of its own, can be watched, and stops with its
-    actor. Without an owner it is compared by identity."""
+    """A ref that runs a callback on tell, Pekko's function ref child: a message adapter, or a
+    stream's stage actor. ``owner`` is its actor; it has a path and uid of its own, can be
+    watched, and stops with its actor or when removed from it. Without an owner it is compared
+    by identity."""
 
-    __slots__ = ("_fn", "_path", "_uid", "owner")
+    __slots__ = ("_fn", "_path", "_stopped", "_uid", "owner")
 
     def __init__(
         self,
@@ -157,6 +158,7 @@ class FunctionRef[T](ActorRef[T]):
         self._path = path
         self._fn = fn
         self._uid = uid
+        self._stopped = False
         self.owner = owner
 
     @property
@@ -172,3 +174,18 @@ class FunctionRef[T](ActorRef[T]):
 
     def tell(self, msg: T) -> None:
         self._fn(msg)
+
+    def stop(self, recipient: ActorRef[Any] | None = None) -> None:
+        """Pekko's ``FunctionRef.stop`` swaps the handler: later tells are dead letters, and the
+        callback, which may hold a stream's graph, can be collected. The dead letters name
+        ``recipient``: this ref, or the actor it stopped with, as an adapter's always have. Only
+        the first stop counts."""
+        owner = self.owner
+        if owner is not None and not self._stopped:
+            self._stopped = True
+            to = recipient if recipient is not None else self
+
+            def dead_letter(msg: T) -> None:
+                owner.system.dead_letter(msg, to)
+
+            self._fn = dead_letter

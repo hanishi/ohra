@@ -294,3 +294,50 @@ async def test_a_stopped_watcher_is_removed_from_what_it_watched():
         await eventually(lambda: not owner_cell.watched_by)
         assert not held[0]._watchers  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
         fut.cancel()
+
+
+async def test_a_watch_of_an_adapter_after_its_actor_stopped_confirms_it_existed():
+    # Pekko's FunctionRef.addWatcher once stopped answers with existenceConfirmed = true
+    from ohra import Signal, Terminated
+
+    async with ActorTestKit() as kit:
+        seen: TestProbe[int] = kit.create_test_probe()
+        actor = kit.spawn(owner(seen.ref), "owner")
+        first, _ = await adapters_of(kit, actor)
+        await kit.stop(actor)
+        got: TestProbe[Terminated] = kit.create_test_probe()
+
+        @Behaviors.setup
+        def watcher(ctx: ActorContext[object]) -> Behavior[object]:
+            ctx.watch(first)
+
+            def on_signal(_: ActorContext[object], sig: Signal) -> Behavior[object]:
+                if isinstance(sig, Terminated):
+                    got.ref.tell(sig)
+                return Behaviors.same
+
+            return Behaviors.receive_signal(on_signal)
+
+        kit.spawn(watcher)
+        terminated = await got.receive_message()
+        assert terminated.ref == first
+        assert terminated._existence_confirmed  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_function_ref_removed_as_its_actor_stops_keeps_its_own_dead_letters():
+    # the actor stops with the removal still queued: the removed ref names itself, not its actor
+    from ohra.cell import _cell_of  # pyright: ignore[reportPrivateUsage]
+
+    async with ActorTestKit() as kit:
+        seen: TestProbe[int] = kit.create_test_probe()
+        actor = kit.spawn(owner(seen.ref), "owner")
+        first, _ = await adapters_of(kit, actor)
+        assert isinstance(first, FunctionRef)
+        cell = _cell_of(actor)
+        kit.system._root.stop_child(actor)  # pyright: ignore[reportPrivateUsage]
+        cell.remove_function_ref(first)  # queued behind the stop
+        await cell.done
+        dead: TestProbe[DeadLetter] = kit.create_test_probe()
+        kit.system.event_stream.tell(EventStream.Subscribe(DeadLetter, dead.ref))
+        first.tell(7)
+        await dead.expect_message(DeadLetter(7, first))

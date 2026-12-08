@@ -1038,7 +1038,7 @@ class _CoreDaemon:
                 # a stopped daemon never blocks the cluster-exiting phase
                 self.cluster.self_exiting.set_result(None)
         elif isinstance(signal, Terminated):
-            for ref in [r for r in self.subscribers if watched_ref(r) == signal.ref]:
+            for ref in [r for r in self.subscribers if r == signal.ref]:
                 del self.subscribers[ref]
             if not self.is_downing_provider(signal.ref):
                 return Behaviors.same
@@ -1846,8 +1846,9 @@ class _CoreDaemon:
             case Subscribe(subscriber, event_class):
                 if (actor := watched_ref(subscriber)) is not None:
                     # A stopped subscriber drops out, as from Pekko's event stream. One plain
-                    # watch per actor, so the actor's message adapters, and the downing provider
-                    # watched in become_initialized, share it; _on_signal drops them all.
+                    # watch per ref (an actor, or a message adapter, which is told when its actor
+                    # stops), shared with the downing provider watched in become_initialized;
+                    # _on_signal drops each one its Terminated names.
                     self.ctx.watch(actor)
                 self.subscribers.setdefault(subscriber, set()).add(event_class)
                 publish_diff(

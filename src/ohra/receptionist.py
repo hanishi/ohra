@@ -173,15 +173,13 @@ def local_receptionist(system: ActorSystem[Any]) -> Behavior[Any]:
                     del registry[key]
 
         def in_use(actor: ActorRef[Any]) -> bool:
-            return any(watched_ref(s) == actor for s in services_per_actor) or any(
-                watched_ref(s) == actor for s in subscriptions_per_actor
-            )
+            return actor in services_per_actor or actor in subscriptions_per_actor
 
         @Behaviors.receive
         def on_message(ctx: ActorContext[_Msg], msg: _Msg) -> Behavior[_Msg]:
             match msg:
                 case Register(key, service, reply_to):
-                    # a local actor, or a message adapter of one, which watches its actor
+                    # a local actor, or a function ref of one (a message adapter), watched itself
                     if (actor := watched_ref(service)) is None:
                         ctx.log.warning(
                             "Receptionist only accepts local actors for registration, ignoring "
@@ -190,7 +188,7 @@ def local_receptionist(system: ActorSystem[Any]) -> Behavior[Any]:
                             key.id,
                         )
                         return Behaviors.same
-                    ctx.watch_with(actor, _ActorTerminated(actor))  # once per actor
+                    ctx.watch_with(actor, _ActorTerminated(actor))  # once per ref
                     if reply_to is not None:
                         reply_to.tell(Registered(key, service))
                     services_per_actor.setdefault(service, set()).add(key)
@@ -217,20 +215,18 @@ def local_receptionist(system: ActorSystem[Any]) -> Behavior[Any]:
                         )
                         return Behaviors.same
                     if (actor := watched_ref(subscriber)) is not None:
-                        ctx.watch_with(actor, _ActorTerminated(actor))  # once per actor
+                        ctx.watch_with(actor, _ActorTerminated(actor))  # once per ref
                     subscriber.tell(listing(key))
                     subscriptions_per_actor.setdefault(subscriber, set()).add(key)
                     subscribers.setdefault(key, set()).add(subscriber)
                 case _ActorTerminated(ref):
-                    for subscriber in [
-                        s for s in subscriptions_per_actor if watched_ref(s) == ref
-                    ]:
+                    for subscriber in [s for s in subscriptions_per_actor if s == ref]:
                         for key in subscriptions_per_actor.pop(subscriber):
                             subscribers[key].discard(subscriber)
                             if not subscribers[key]:
                                 del subscribers[key]
                     left: set[ServiceKey[Any]] = set()
-                    for service in [s for s in services_per_actor if watched_ref(s) == ref]:
+                    for service in [s for s in services_per_actor if s == ref]:
                         service_keys = services_per_actor.pop(service)
                         left |= service_keys
                         for key in service_keys:

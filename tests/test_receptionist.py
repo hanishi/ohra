@@ -275,8 +275,8 @@ async def test_a_service_that_subscribes_too_leaves_its_keys_when_it_stops():
 
 
 async def test_a_message_adapter_registers_and_leaves_with_its_actor():
-    """Pekko's LocalReceptionist registers any local ref; an adapter's actor is watched once,
-    with the actor itself registered under another key."""
+    """Pekko's LocalReceptionist registers any local ref; the adapter is watched itself and is
+    told when its actor stops, with the actor registered under another key."""
 
     @Behaviors.setup
     def registering(ctx: ActorContext[Any]) -> Behavior[Any]:
@@ -303,3 +303,45 @@ async def test_a_message_adapter_registers_and_leaves_with_its_actor():
         assert (
             await ask(rec, lambda r: Find(GREETER, r), timeout=1)
         ).service_instances == frozenset()
+
+
+async def test_an_actor_registered_with_its_adapter_subscribed_leaves_no_dead_letter():
+    """Pekko's finishTerminate stops an actor's function refs before it tells its own watchers,
+    so the receptionist drops the adapter's subscription before it removes the actor's service
+    and has no stopped subscriber to tell the new listing to."""
+    from ohra.testkit import ActorTestKit, FishingOutcomes, TestProbe
+
+    async with ActorTestKit() as kit:
+        listings: TestProbe[Listing[str]] = kit.create_test_probe()
+
+        @Behaviors.setup
+        def registering(ctx: ActorContext[Any]) -> Behavior[Any]:
+            rec = Receptionist(ctx.system).ref
+            rec.tell(Register(GREETER, ctx.self))
+
+            def forward(listing: Listing[str]) -> str:
+                listings.ref.tell(listing)
+                return "listed"
+
+            rec.tell(Subscribe(GREETER, ctx.message_adapter(forward)))
+            return Behaviors.receive_message(
+                lambda msg: Behaviors.stopped() if msg == "stop" else Behaviors.same
+            )
+
+        actor = kit.spawn(registering)
+        await listings.fish_for_message(
+            3,
+            lambda listing: (
+                FishingOutcomes.complete()
+                if actor in listing.service_instances
+                else FishingOutcomes.continue_and_ignore()
+            ),
+        )
+        dead = kit.create_dead_letter_probe()
+        actor.tell("stop")
+        await kit.create_test_probe().expect_terminated(actor)
+        found: TestProbe[Listing[str]] = kit.create_test_probe()
+        Receptionist(kit.system).ref.tell(Find(GREETER, found.ref))
+        assert (await found.receive_message()).service_instances == frozenset()
+        kit.system.dead_letter("marker", actor)
+        assert (await dead.receive_message()).message == "marker"

@@ -1292,9 +1292,9 @@ def _replicator(settings: ReplicatorSettings) -> Behavior[_Msg]:
             _add_binding(new_subscribers, key.id, subscriber)
             if key.id not in subscription_keys:
                 subscription_keys[key.id] = key
-            # a local actor, or a message adapter of one, whose actor is watched
+            # a local actor, or a function ref of one (a message adapter), watched itself
             if (actor := watched_ref(subscriber)) is not None:
-                ctx.watch_with(actor, _SubscriberTerminated(actor))  # once per actor
+                ctx.watch_with(actor, _SubscriberTerminated(actor))  # once per ref
 
         def cleanup_expired() -> None:
             nonlocal current_used_timestamp
@@ -1336,10 +1336,10 @@ def _replicator(settings: ReplicatorSettings) -> Behavior[_Msg]:
                 subscription_keys.pop(key.id, None)
 
         def has_subscriber_actor(actor: ActorRef[Any]) -> bool:
-            """Pekko's hasSubscriber(subscriber), for the actor a watch of each subscriber
-            watches."""
+            """Pekko's hasSubscriber(subscriber), for what a watch of each subscriber watches: the
+            subscriber itself."""
             return any(
-                watched_ref(s) == actor
+                s == actor
                 for m in (subscribers, wildcard_subscribers, new_subscribers)
                 for subs in m.values()
                 for s in subs
@@ -1359,9 +1359,9 @@ def _replicator(settings: ReplicatorSettings) -> Behavior[_Msg]:
 
         def receive_terminated(ref: ActorRef[Any]) -> None:
             def remove(m: dict[str, set[ActorRef[Any]]]) -> list[str]:
-                keys = [k for k, subs in m.items() if any(watched_ref(s) == ref for s in subs)]
+                keys = [k for k, subs in m.items() if any(s == ref for s in subs)]
                 for k in keys:
-                    for s in [s for s in m[k] if watched_ref(s) == ref]:
+                    for s in [s for s in m[k] if s == ref]:
                         _remove_binding(m, k, s)
                 return keys
 

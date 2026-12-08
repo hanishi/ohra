@@ -52,7 +52,6 @@ class Materializer:
         system = self._system()
         if system is None or system._system_root.stopping:  # pyright: ignore[reportPrivateUsage]
             raise RuntimeError("stream materializer has been shut down")
-        root = system._system_root  # pyright: ignore[reportPrivateUsage]
         ctx = _Ctx(system)
         try:
             drive, mat = graph._build(ctx)  # pyright: ignore[reportPrivateUsage]
@@ -71,15 +70,22 @@ class Materializer:
                 drive.close()
                 ctx.abort()
 
-        child = _child(_child(root, "Materializers"), "StreamSupervisor").spawn_child(
-            _run(start), None, None
-        )
+        child = stream_supervisor(system).spawn_child(_run(start), None, None)
         child.done.add_done_callback(ended)
         return mat
 
 
 class _Stop:
     """The stream ended: its actor stops."""
+
+
+def stream_supervisor(system: ActorSystem[Any]) -> ActorCell[Any]:
+    """Pekko's ``materializer.supervisor``: the parent of each run's actor, and the owner of the
+    stage actors' function refs (``ActorSource.actor_ref``'s ref)."""
+    root = system._system_root  # pyright: ignore[reportPrivateUsage]
+    if root.stopping:  # a stage built while the system terminates, as materialize() refuses
+        raise RuntimeError("stream materializer has been shut down")
+    return _child(_child(root, "Materializers"), "StreamSupervisor")
 
 
 def _child(parent: ActorCell[Any], name: str) -> ActorCell[Any]:

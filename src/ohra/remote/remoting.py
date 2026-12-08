@@ -27,7 +27,13 @@ from typing import TYPE_CHECKING, Any
 
 from ..eventstream import EventStream
 from ..ref import UNDEFINED_UID, ActorRef, FunctionRef, LocalRef
-from .serialization import Json, Serialization, SerializationError, remotable
+from .serialization import (
+    Json,
+    OversizedPayloadError,
+    Serialization,
+    SerializationError,
+    remotable,
+)
 from .settings import RemoteSettings
 from .throttler import Direction, Throttler
 from .tls import RotatingKeysSSLEngineProvider
@@ -288,16 +294,10 @@ def pack(obj: Json) -> bytes:
     return _framed(json.dumps(obj, separators=(",", ":")).encode())
 
 
-def _bounded(obj: Json) -> bytes:
-    return _checked(json.dumps(obj, separators=(",", ":")).encode())
-
-
 def _checked(body: bytes) -> bytes:
     # before compression: the receiver bounds the inflated body by the same limit
     if len(body) > MAX_FRAME:
-        raise SerializationError(
-            f"message of {len(body)} bytes exceeds the {MAX_FRAME} byte frame limit"
-        )
+        raise OversizedPayloadError(len(body), MAX_FRAME)
     return _framed(body)
 
 
@@ -499,7 +499,7 @@ class Remoting:
     def _send_system(self, path: str, msg: object, uid: int) -> None:
         """Pekko's send of a system message: through the association's acked delivery. The
         message is encoded to JSON text once; each numbering splices it into a frame."""
-        wire = json.dumps(Serialization.encode(msg, self.ref_path), separators=(",", ":"))
+        wire = self._json(msg)
         # before touching the network, with a seq longer than any real one: an unsendable
         # message opens nothing and numbers nothing
         self.system_frame(with_uid(path, uid), wire, 2**63)
@@ -509,14 +509,18 @@ class Remoting:
         self.association(_address_of(path)).send_system(path, uid, msg, wire)
 
     def _frame(self, path: str, msg: object) -> bytes:
-        return _bounded(
-            {
-                "kind": "msg",
-                "to": path,
-                "from": None,
-                "message": Serialization.encode(msg, self.ref_path),
-            }
+        message = self._json(msg)
+        return _checked(
+            f'{{"kind":"msg","to":{json.dumps(path)},"from":null,"message":{message}}}'.encode()
         )
+
+    def _json(self, msg: object) -> str:
+        """``msg`` as JSON text. A value nested too deep for the encoder is unsendable, as one the
+        receiver's ``json.loads`` would refuse."""
+        try:
+            return json.dumps(Serialization.encode(msg, self.ref_path), separators=(",", ":"))
+        except RecursionError as e:
+            raise SerializationError("message nested too deep to encode") from e
 
     def system_frame(self, to: str, wire: str, seq_no: int) -> bytes:
         """A system message's frame, numbered for acked delivery; acks go to ``ack_reply_to``.

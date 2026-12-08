@@ -229,6 +229,60 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
+### Topics
+
+A topic is Apache Pekko's typed pub-sub: actors subscribe to a named topic, and any actor can publish to it. `Topic.apply("fruit")` is the behavior of one topic instance. Spawn one wherever you publish or subscribe, on as many nodes as you like; the instances find each other through the receptionist. An instance with subscribers registers under the topic's name, and a `Publish` goes once to every registered instance, which tells its own subscribers. A node gets one copy however many subscribers it has, and a node with none gets nothing. Subscribers are watched and leave the topic when they stop, message adapters included. A `Publish` that finds no subscriber anywhere is published on the event stream as `Dropped`, with the reason "No topic subscribers known". `Topic.GetTopicStats(reply_to)` replies with `TopicStats(local_subscriber_count, topic_instance_count)`. `Topic.apply("fruit")` takes its message type from the annotation it is assigned to; `Topic.create(Fruit, "fruit")` names it, where there is no annotation to read it from.
+
+```python
+import asyncio
+from dataclasses import dataclass
+
+from ohra import ActorContext, ActorRef, ActorSystem, Behavior, Behaviors, Topic, remotable
+
+
+@remotable  # needed only to cross nodes: the topic sends the message to the other nodes as it is
+@dataclass(frozen=True)
+class Fruit:
+    name: str
+
+
+def eater(name: str) -> Behavior[Fruit]:
+    @Behaviors.receive_message
+    def on_fruit(fruit: Fruit) -> Behavior[Fruit]:
+        print(f"{name} got {fruit.name}")
+        return Behaviors.same
+
+    return on_fruit
+
+
+@Behaviors.setup
+def market(ctx: ActorContext[Fruit]) -> Behavior[Fruit]:
+    topic: ActorRef[Topic.Command[Fruit]] = ctx.spawn(Topic.apply("fruit"), "FruitTopic")
+    topic.tell(Topic.Subscribe(ctx.spawn(eater("alice"), "alice")))
+    topic.tell(Topic.Subscribe(ctx.spawn(eater("bob"), "bob")))
+
+    @Behaviors.receive_message
+    def publish(fruit: Fruit) -> Behavior[Fruit]:
+        topic.tell(Topic.Publish(fruit))
+        return Behaviors.same
+
+    return publish
+
+
+async def main() -> None:
+    async with ActorSystem(market, "app") as system:
+        system.tell(Fruit("banana"))  # alice got banana, bob got banana
+        await asyncio.sleep(0.1)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+An instance learns of the others, itself included, only when the receptionist lists them. Until then a `Publish` reaches its local subscribers only, as in Pekko, which is why the banana above arrives although the topic was just started.
+
+On a cluster node the receptionist is replicated, so the instances on every node see each other: start the topic under the same name on each node. A published message crosses nodes as it is, so its type must be `@remotable`. One that cannot be sent is logged as an error ("Failed to serialize message") and dropped for the other nodes, as Apache Pekko's remoting does; one over the 16 MiB frame is also published as `Dropped`. The subscribers on its own node still get it. An `Unsubscribe` or a stopped subscriber takes effect on its own node at once, and on the other nodes when the receptionist's change reaches them.
+
 ### Coordinated shutdown
 
 `terminate()` does not just stop the guardian. It runs Pekko's twelve phases in order, each with a timeout, and each layer adds its tasks to the phase where it belongs:

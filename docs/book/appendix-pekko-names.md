@@ -41,6 +41,7 @@
 | `ClusterEvent.MemberTombstonesChanged` | `MemberTombstonesChanged` in `ohra.cluster.core`, internal |
 | `pekko.cluster.quarantine-removed-node-after` | `ClusterSettings.quarantine_removed_node_after`, in seconds |
 | serialization bindings and manifests | `@remotable` on a frozen dataclass; self-describing JSON with `$type` and `$ref` |
+| `OversizedPayloadException` | `OversizedPayloadError`, a `SerializationError` raised at `tell` for a message over the 16 MiB frame |
 | `pekko.cluster.seed-nodes` and the other `pekko.cluster.*` settings | `ActorSystem(..., cluster=ClusterSettings(seed_nodes=(Address(name, host, port), ...), ...))`; the failure detector settings are `ClusterSettings` fields in seconds |
 | `pekko.cluster.roles`, `pekko.cluster.role.<name>.min-nr-of-members` | `ClusterSettings(roles=frozenset({...}), min_nr_of_members_of_role={...})` |
 | `Cluster(system).selfRoles`, `Member.roles`, `hasRole`, `dataCenter` | `self_roles`, `roles`, `has_role`, `data_center` |
@@ -60,6 +61,10 @@
 | `ClusterReceptionist.Entry(ref, systemUid)` | `Entry(ref, system_uid, created_timestamp)` in `ohra.cluster.receptionist.registry` |
 | `Receptionist.Subscribe(key, subscriber)` | `ohra.receptionist.Subscribe(key, subscriber)`; the top-level `Subscribe` is the cluster's |
 | `Listing.serviceInstances(key)` / `allServiceInstances(key)` / `servicesWereAddedOrRemoved` | `listing.service_instances` / `all_service_instances` / `services_were_added_or_removed`, fields of `Listing[T]` |
+| `Topic[T]("name")` (`pekko.actor.typed.pubsub`) | `Topic.apply("name")`, its `T` taken from the annotation: `topic: ActorRef[Topic.Command[T]] = ctx.spawn(Topic.apply("name"), ...)`; `Topic` is in `ohra` and `ohra.pubsub` |
+| `Topic.Publish(message)`, `Topic.Subscribe(subscriber)`, `Topic.Unsubscribe(subscriber)`, `Topic.GetTopicStats(replyTo)` | same names, `reply_to` |
+| `Topic.TopicStats.localSubscriberCount` / `topicInstanceCount` | `local_subscriber_count` / `topic_instance_count` |
+| `Topic.create(messageClass, topicName)` | `Topic.create(message_class, topic_name)`, its `T` taken from the class |
 | `ClusterSingleton(system).init(SingletonActor(behavior, "name"))`, `withStopMessage`, `withSettings` | same, `with_stop_message`, `with_settings`; returns the proxy ref |
 | `ClusterSingletonSettings` / `ClusterSingletonManagerSettings` (`removal-margin`, `hand-over-retry-interval`, `min-number-of-hand-over-retries`, `singleton-identification-interval`, `buffer-size`, `role`) | `ClusterSingletonSettings` with the same fields in snake_case, seconds; `withRole`/`withNoRole` are `with_role`/`with_no_role`, and `role` is `str | None` |
 | `CoordinatedShutdown(system).addTask(phase, name)(task)` | `CoordinatedShutdown(system).add_task(phase, name, task)`; `add_actor_termination_task`, `run(reason)`, `shutdown_reason`, `timeout(phase)`, `total_timeout` |

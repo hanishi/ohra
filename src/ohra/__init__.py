@@ -164,6 +164,7 @@ from .patterns import (
     ask_with_status,
     batching,
 )
+from .pubsub import Topic
 from .receptionist import (
     Deregister,
     Deregistered,
@@ -195,7 +196,12 @@ from .remote import (
     ThisActorSystemQuarantinedEvent,
     UniqueAddress,
 )
-from .remote.serialization import Serialization, SerializationError, remotable
+from .remote.serialization import (
+    OversizedPayloadError,
+    Serialization,
+    SerializationError,
+    remotable,
+)
 from .result import Failure, Success, Try
 from .routers import PoolRouter, Routers
 from .scheduler import Cancellable, Scheduler
@@ -329,6 +335,7 @@ __all__ = [
     "NotUsed",
     "NumberOfProcesses",
     "OverflowStrategy",
+    "OversizedPayloadError",
     "HashCodeMessageExtractor",
     "HashCodeNoEnvelopeMessageExtractor",
     "Passivate",
@@ -403,6 +410,7 @@ __all__ = [
     "Terminated",
     "TimeoutSettings",
     "TimerScheduler",
+    "Topic",
     "Try",
     "UniqueAddress",
     "UniqueKillSwitch",

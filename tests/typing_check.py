@@ -49,6 +49,8 @@ from ohra.stream import (
     Keep,
     KillSwitches,
     NotUsed,
+    OverflowStrategy,
+    PubSub,
     RunnableGraph,
     Sink,
     Source,
@@ -353,3 +355,21 @@ def topic_is_typed(ctx: ActorContext[Any]) -> None:
     created = ctx.spawn(Topic.create(Fruit, "fruit"), "CreatedTopic")  # T from the class
     created.tell(Topic.Publish(Fruit("kiwi")))
     created.tell(Topic.Publish("kiwi"))  # type: ignore[arg-type]
+
+
+def pubsub_is_typed(system: ActorSystem[Any], topic: ActorRef[Topic.Command[Fruit]]) -> None:
+    Source.single(Fruit("fig")).run_with(PubSub.sink(topic), system)
+    Source.single("fig").run_with(PubSub.sink(topic), system)  # type: ignore[arg-type]
+    fruits: Source[Fruit, NotUsed] = PubSub.source(topic, 10, OverflowStrategy.fail)
+    names: Source[str, NotUsed] = PubSub.source(topic, 10, OverflowStrategy.fail)  # type: ignore[assignment]
+    print(fruits, names)
+
+
+def sink_map_materialized_value_is_typed(system: ActorSystem[Any]) -> None:
+    seq: Sink[int, asyncio.Future[list[int]]] = Sink.seq()
+    tagged: Sink[int, tuple[str, asyncio.Future[list[int]]]] = seq.map_materialized_value(
+        lambda f: ("seq", f)
+    )
+    wrong: Sink[int, str] = seq.map_materialized_value(lambda f: ("seq", f))  # type: ignore[assignment]
+    Source.single("one").run_with(tagged, system)  # type: ignore[arg-type]
+    print(wrong)

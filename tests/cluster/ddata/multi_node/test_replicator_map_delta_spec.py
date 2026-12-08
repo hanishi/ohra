@@ -28,8 +28,9 @@ Mapping:
   a ``TestProbe`` as ``reply_to``. The random operations are fire and forget in Pekko; here their
   replies go to a probe that is never read.
 - Pekko's ``errorLogProbe`` subscribes to the event stream's ``Error`` events, to see that no
-  ``OversizedPayloadException`` is logged. ohra has no such exception: a replica message over the
-  frame limit (``MAX_FRAME``) is logged as an error by ``send_to_replica`` and not sent. So the
+  ``OversizedPayloadException`` is logged. ohra's ``OversizedPayloadError``, raised for a replica
+  message over the frame limit (``MAX_FRAME``), is caught by ``send_to_replica``, which logs an
+  error and does not send. So the
   check is ``errors_logged()``: no record at ERROR or above from the start of that case. All
   nodes log to the same logger, so it sees every node's errors, not only this one's.
 - ``Thread.sleep(d)`` of the ``Delay`` operation is ``asyncio.sleep(d / 1000)``.

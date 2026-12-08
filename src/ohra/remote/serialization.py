@@ -37,6 +37,16 @@ class SerializationError(Exception):
     """A value cannot cross the wire: unregistered type, unsupported value, or unknown manifest."""
 
 
+class OversizedPayloadError(SerializationError):
+    """Pekko's ``OversizedPayloadException``: a message of ``size`` bytes, over the ``limit`` of
+    one frame."""
+
+    def __init__(self, size: int, limit: int) -> None:
+        super().__init__(f"message of {size} bytes exceeds the {limit} byte frame limit")
+        self.size = size
+        self.limit = limit
+
+
 _registry: dict[str, type] = {}
 _manifests: dict[type, str] = {}
 _RESERVED = frozenset(("$ref", "$type", "$entity", "$region", "$map", "$tuple", "$frozenset"))

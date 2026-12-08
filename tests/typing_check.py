@@ -38,6 +38,7 @@ from ohra import (
     SpawnProtocol,
     StashBuffer,
     TimerScheduler,
+    Topic,
     UniqueAddress,
     StatusReply,
     ask_with_status,
@@ -336,3 +337,19 @@ async def ask_with_status_is_typed(ref: ActorRef[StatusRequest]) -> None:
 
 
 def ref_of_status() -> ActorRef[StatusReply[str]]: ...
+
+
+@dataclass(frozen=True)
+class Fruit:
+    name: str
+
+
+def topic_is_typed(ctx: ActorContext[Any]) -> None:
+    topic: ActorRef[Topic.Command[Fruit]] = ctx.spawn(Topic.apply("fruit"), "FruitTopic")
+    topic.tell(Topic.Publish(Fruit("banana")))
+    topic.tell(Topic.Publish("banana"))  # type: ignore[arg-type]
+    str_ref: ActorRef[str] = ctx.spawn(Behaviors.ignore, "eater")
+    topic.tell(Topic.Subscribe(str_ref))  # type: ignore[arg-type]
+    created = ctx.spawn(Topic.create(Fruit, "fruit"), "CreatedTopic")  # T from the class
+    created.tell(Topic.Publish(Fruit("kiwi")))
+    created.tell(Topic.Publish("kiwi"))  # type: ignore[arg-type]

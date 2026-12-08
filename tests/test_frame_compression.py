@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
-from ohra import ActorSystem, Behaviors, SerializationError
+from ohra import ActorSystem, Behaviors, OversizedPayloadError, SerializationError
 from ohra.cluster import Cluster, ClusterSettings, Join
 from ohra.cluster.ddata import DistributedData, ORSet, ORSetKey, Replicator
 from ohra.remote import Address, remotable
@@ -104,13 +104,29 @@ async def test_a_second_gzip_member_in_a_frame_is_refused():
         await read_frame(reader_of(struct.pack(">I", len(body)) + body))
 
 
+@remotable
+@dataclass(frozen=True)
+class Nested:
+    value: object
+
+
+async def test_a_message_nested_too_deep_is_refused_by_the_sender():
+    deep: object = 0
+    for _ in range(5000):
+        deep = [deep]
+    async with ActorSystem(Behaviors.empty, "a", address=("127.0.0.1", free_port())) as a:
+        remote = a.resolve("ohra://b@127.0.0.1:1/user/x")
+        with pytest.raises(SerializationError, match="nested too deep"):
+            remote.tell(Nested(deep))
+
+
 async def test_a_body_over_max_frame_is_refused_by_the_sender_before_compression():
     """MAX_FRAME bounds the uncompressed body on both sides, so a frame that is sent is always
     one the receiver takes."""
     with patch.object(remoting_module, "MAX_FRAME", 2**16):
         async with ActorSystem(Behaviors.empty, "a", address=("127.0.0.1", free_port())) as a:
             remote = a.resolve("ohra://b@127.0.0.1:1/user/x")
-            with pytest.raises(SerializationError, match="frame limit"):
+            with pytest.raises(OversizedPayloadError, match="frame limit"):
                 remote.tell(Bulky("x" * 2**17))  # gzips to a few hundred bytes
 
 

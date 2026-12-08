@@ -7,7 +7,13 @@ from .quarantined_event import (
     ThisActorSystemQuarantinedEvent,
 )
 from .remoting import Address, RemoteRef, Remoting, UniqueAddress, resolve_local, unique_address
-from .serialization import Json, Serialization, SerializationError, remotable
+from .serialization import (
+    Json,
+    OversizedPayloadError,
+    Serialization,
+    SerializationError,
+    remotable,
+)
 from .settings import RemoteSettings, WatchFailureDetectorSettings
 from .throttler import Direction
 from .tls import RotatingKeysSSLEngineProvider
@@ -17,6 +23,7 @@ __all__ = [
     "Direction",
     "GracefulShutdownQuarantinedEvent",
     "Json",
+    "OversizedPayloadError",
     "QuarantinedEvent",
     "RemoteRef",
     "RemoteSettings",

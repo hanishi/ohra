@@ -281,7 +281,7 @@ if __name__ == "__main__":
 
 An instance learns of the others, itself included, only when the receptionist lists them. Until then a `Publish` reaches its local subscribers only, as in Pekko, which is why the banana above arrives although the topic was just started.
 
-On a cluster node the receptionist is replicated, so the instances on every node see each other: start the topic under the same name on each node. A published message crosses nodes as it is, so its type must be `@remotable`. One that cannot be sent is logged as an error ("Failed to serialize message") and dropped for the other nodes, as Apache Pekko's remoting does; one over the 16 MiB frame is also published as `Dropped`. The subscribers on its own node still get it. An `Unsubscribe` or a stopped subscriber takes effect on its own node at once, and on the other nodes when the receptionist's change reaches them.
+On a cluster node the receptionist is replicated, so the instances on every node see each other: start the topic under the same name on each node. A published message crosses nodes as it is, so its type must be `@remotable`. One that cannot be sent is logged as an error ("Failed to serialize message") and dropped for the other nodes, and for any subscriber on another node, as Apache Pekko's remoting does; one over the 16 MiB frame is also published as `Dropped`. The subscribers on its own node still get it. An `Unsubscribe` or a stopped subscriber takes effect on its own node at once, and on the other nodes when the receptionist's change reaches them.
 
 ### Coordinated shutdown
 

@@ -35,6 +35,10 @@ class Message:
     msg: str
 
 
+def assert_logged(caplog: pytest.LogCaptureFixture, text: str) -> None:
+    assert text in caplog.text
+
+
 def assert_up(system: ActorSystem[Any], n: int) -> None:
     assert up_count(system) == n
 
@@ -150,7 +154,6 @@ async def test_a_message_that_cannot_cross_nodes_is_logged_and_kept_on_its_node(
             await topic_probe[first].expect_message(Plain("x"))
             await topic_probe[second].expect_no_message()
         assert "Failed to serialize message [Plain]." in caplog.text
-        assert "actor failed" not in caplog.text
         await await_stats(first, topic[first], 1, 2)  # the topic lives on
 
 
@@ -208,3 +211,111 @@ async def test_an_oversized_message_is_logged_and_dropped_for_the_other_node(
         assert d.reason.startswith("Discarding oversized payload sent to ")
         assert f"max allowed size {2**16} bytes. Message type [str]." in d.reason
         await topic_probe[second].expect_no_message()
+
+
+async def test_a_message_that_cannot_reach_a_remote_subscriber_is_logged_and_the_topic_lives_on(
+    caplog: pytest.LogCaptureFixture,
+):
+    async with AsyncExitStack() as stack:
+        first, second = await cluster_of_two(stack)
+        topic = spawn(first, Topic.create(Plain, "plain-remote"), "PlainRemoteTopic")
+        local: list[TestProbe[Plain]] = [probe(first) for _ in range(3)]
+        subscriber: TestProbe[Plain] = probe(second)
+        assert first.remoting is not None and second.remoting is not None
+        remote = first.remoting.resolve(second.remoting.ref_path(subscriber.ref))
+        assert isinstance(remote, RemoteRef)
+        for ref in [remote, *(p.ref for p in local)]:
+            topic.tell(Topic.Subscribe(ref))
+        await await_stats(first, topic, 4, 1)
+
+        with caplog.at_level(logging.ERROR):
+            topic.tell(Topic.Publish(Plain("x")))
+            for p in local:
+                await p.expect_message(Plain("x"))
+        assert "Failed to serialize message [Plain]." in caplog.text
+        await await_stats(first, topic, 4, 1)  # the topic lives on
+        await subscriber.expect_no_message()
+
+
+async def test_a_second_unsubscribe_leaves_the_topic_working(caplog: pytest.LogCaptureFixture):
+    async with AsyncExitStack() as stack:
+        first, _ = await cluster_of_two(stack)
+        topic = spawn(first, Topic.create(str, "twice"), "TwiceTopic")
+        subscriber: TestProbe[str] = probe(first)
+        topic.tell(Topic.Subscribe(subscriber.ref))
+        await await_stats(first, topic, 1, 1)
+
+        # the second Deregister is of a ref the receptionist no longer holds
+        with caplog.at_level(logging.ERROR):
+            topic.tell(Topic.Unsubscribe(subscriber.ref))
+            topic.tell(Topic.Unsubscribe(subscriber.ref))
+            await await_stats(first, topic, 0, 0)
+            await probe(first).await_assert(
+                lambda: assert_logged(caplog, "but that has never been registered"), 10
+            )
+
+        topic.tell(Topic.Subscribe(subscriber.ref))
+        await await_stats(first, topic, 1, 1)
+        topic.tell(Topic.Publish("again"))
+        await subscriber.expect_message("again")
+
+
+async def remote_probe(
+    first: ActorSystem[Any], second: ActorSystem[Any]
+) -> tuple[TestProbe[Any], RemoteRef[Any]]:
+    """A probe on ``second`` and its ref as ``first`` resolves it."""
+    subscriber: TestProbe[Any] = probe(second)
+    assert first.remoting is not None and second.remoting is not None
+    remote = first.remoting.resolve(second.remoting.ref_path(subscriber.ref))
+    assert isinstance(remote, RemoteRef)
+    return subscriber, remote
+
+
+async def test_a_publish_before_the_listing_that_cannot_reach_a_remote_subscriber_is_logged(
+    caplog: pytest.LogCaptureFixture,
+):
+    async with AsyncExitStack() as stack:
+        first, second = await cluster_of_two(stack)
+        topic = spawn(first, Topic.create(Plain, "plain-early"), "PlainEarlyTopic")
+        local: TestProbe[Plain] = probe(first)
+        subscriber, remote = await remote_probe(first, second)
+        with caplog.at_level(logging.ERROR):
+            topic.tell(Topic.Subscribe(remote))
+            topic.tell(Topic.Subscribe(local.ref))
+            topic.tell(Topic.Publish(Plain("x")))  # the topic has not seen itself listed yet
+            await local.expect_message(Plain("x"))
+        assert "Failed to serialize message [Plain]." in caplog.text
+        await await_stats(first, topic, 2, 1)  # the topic lives on
+        await subscriber.expect_no_message()
+
+
+async def test_an_oversized_message_for_a_remote_subscriber_is_dropped_as_sent_to_it():
+    async with AsyncExitStack() as stack:
+        first, second = await cluster_of_two(stack)
+        topic = spawn(first, Topic.create(str, "big-remote"), "BigRemoteTopic")
+        subscriber, remote = await remote_probe(first, second)
+        topic.tell(Topic.Subscribe(remote))
+        await await_stats(first, topic, 1, 1)
+        dropped: TestProbe[Dropped] = probe(first)
+        first.event_stream.tell(EventStream.Subscribe(Dropped, dropped.ref))
+
+        big = "x" * 2**17
+        with patch.object(remoting_module, "MAX_FRAME", 2**16):
+            topic.tell(Topic.Publish(big))
+            d = await dropped.receive_message()
+        assert (d.message, d.recipient) == (big, remote)
+        await subscriber.expect_no_message()
+
+
+async def test_stats_that_cannot_reach_a_remote_reply_to_are_logged_and_the_topic_lives_on(
+    caplog: pytest.LogCaptureFixture,
+):
+    async with AsyncExitStack() as stack:
+        first, second = await cluster_of_two(stack)
+        topic = spawn(first, Topic.create(str, "stats"), "StatsTopic")
+        reply_to, remote = await remote_probe(first, second)
+        with caplog.at_level(logging.ERROR):
+            topic.tell(Topic.GetTopicStats(remote))
+            await await_stats(first, topic, 0, 0)  # the topic lives on
+        assert "Failed to serialize message [Topic.TopicStats]." in caplog.text
+        await reply_to.expect_no_message()

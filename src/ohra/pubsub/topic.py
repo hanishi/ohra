@@ -39,7 +39,8 @@ class Topic:
 
     @dataclass(frozen=True, slots=True)
     class Subscribe[T]:
-        """Subscribe ``subscriber``; it is watched, and removed when it stops."""
+        """Subscribe ``subscriber``; it is watched, and removed when it stops. Should only be used
+        for local subscribers, as in Pekko."""
 
         subscriber: ActorRef[T]
 
@@ -102,6 +103,26 @@ class _SubscriberTerminated:
 type _Msg = Topic.Command[Any] | _TopicInstancesUpdated | _MessagePublished | _SubscriberTerminated
 
 
+def _tell(ctx: ActorContext[_Msg], recipient: ActorRef[Any], envelope: Any, message: Any) -> None:
+    """Tell ``recipient`` ``envelope``, which carries ``message``. Pekko's tell never throws: a
+    message that cannot be serialized for a remote recipient is logged and dropped by Artery's
+    Encoder, where ohra's remote tell raises, so the topic does it here and goes on."""
+    try:
+        recipient.tell(envelope)
+    except OversizedPayloadError as e:  # as Artery's Encoder
+        name = type(message).__qualname__
+        reason = (
+            f"Discarding oversized payload sent to {recipient}: max allowed size {e.limit} "
+            f"bytes. Message type [{name}]."
+        )
+        ctx.log.error("Failed to serialize oversized message [%s].", name, exc_info=True)
+        ctx.system.dropped(envelope, reason, recipient)
+    except SerializationError:  # Artery logs and drops it
+        ctx.log.error(
+            "Failed to serialize message [%s].", type(message).__qualname__, exc_info=True
+        )
+
+
 def _topic(topic_name: str, message_class: type[Any] | None) -> Behavior[_Msg]:
     @Behaviors.setup
     def setup(ctx: ActorContext[_Msg]) -> Behavior[_Msg]:
@@ -145,40 +166,21 @@ def _topic(topic_name: str, message_class: type[Any] | None) -> Behavior[_Msg]:
                                     type(msg).__qualname__,
                                 )
                                 for subscriber in local_subscribers:
-                                    subscriber.tell(message)
+                                    _tell(ctx, subscriber, message, message)
                         else:
                             ctx.log.log(
                                 _TRACE, "Publishing message of type [%s]", type(msg).__qualname__
                             )
                             pub = _MessagePublished(message)
                             for instance in topic_instances:
-                                try:
-                                    instance.tell(pub)
-                                except OversizedPayloadError as e:  # as Artery's Encoder
-                                    name = type(message).__qualname__
-                                    reason = (
-                                        f"Discarding oversized payload sent to {instance}: max "
-                                        f"allowed size {e.limit} bytes. Message type [{name}]."
-                                    )
-                                    ctx.log.error(
-                                        "Failed to serialize oversized message [%s].",
-                                        name,
-                                        exc_info=True,
-                                    )
-                                    ctx.system.dropped(pub, reason, instance)
-                                except SerializationError:  # Artery logs and drops it
-                                    ctx.log.error(
-                                        "Failed to serialize message [%s].",
-                                        type(message).__qualname__,
-                                        exc_info=True,
-                                    )
+                                _tell(ctx, instance, pub, message)
                         return Behaviors.same
                     case _MessagePublished(message):
                         ctx.log.log(
                             _TRACE, "Message of type [%s] published", type(message).__qualname__
                         )
                         for subscriber in local_subscribers:
-                            subscriber.tell(message)
+                            _tell(ctx, subscriber, message, message)
                         return Behaviors.same
                     case Topic.Subscribe(subscriber):
                         if subscriber not in local_subscribers:
@@ -233,9 +235,8 @@ def _topic(topic_name: str, message_class: type[Any] | None) -> Behavior[_Msg]:
                         ctx.log.debug("Topic list updated [%s]", new_topics)
                         return topic(new_topics, local_subscribers)
                     case Topic.GetTopicStats(reply_to):
-                        reply_to.tell(
-                            Topic.TopicStats(len(local_subscribers), len(topic_instances))
-                        )
+                        stats = Topic.TopicStats(len(local_subscribers), len(topic_instances))
+                        _tell(ctx, reply_to, stats, stats)
                         return Behaviors.same
 
             return on_message

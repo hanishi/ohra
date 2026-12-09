@@ -184,6 +184,9 @@ class SourceQueue[T]:
             case OverflowStrategy.fail:
                 self._overflow_failure(fut)
             case OverflowStrategy.backpressure:
+                _log.debug(
+                    "Failing because buffer is full and overflowStrategy is: [Backpressure]"
+                )
                 fut.set_exception(
                     RuntimeError(
                         "You have to wait for previous offer to be resolved to send another one"
@@ -191,7 +194,7 @@ class SourceQueue[T]:
                 )
 
     def _overflow_failure(self, fut: asyncio.Future[QueueOfferResult]) -> None:
-        _log.debug("Failing because buffer is full and overflowStrategy is: [Fail]")
+        _log.error("Failing because buffer is full and overflowStrategy is: [Fail]")
         exc = BufferOverflowError(f"Buffer overflow (max capacity was: {self._max})!")
         fut.set_result(Failure(exc))
         self._finish(exc)

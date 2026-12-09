@@ -106,6 +106,27 @@ async def test_backpressure_buffer_zero_second_offer_fails():
         await asyncio.gather(first, return_exceptions=True)
 
 
+async def test_backpressure_buffer_zero_second_offer_logs_at_debug(
+    caplog: pytest.LogCaptureFixture,
+):
+    async with ActorTestKit() as kit:
+        q, sq = _pair(0, OverflowStrategy.backpressure, kit)
+        first = asyncio.ensure_future(q.offer(1))
+        await asyncio.sleep(0)
+        with caplog.at_level("DEBUG", logger="ohra.stream.queue"):
+            with pytest.raises(RuntimeError):
+                await q.offer(2)
+        first.cancel()
+        sq.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        assert any(
+            r.levelname == "DEBUG"
+            and "Failing because buffer is full and overflowStrategy is: [Backpressure]"
+            in r.getMessage()
+            for r in caplog.records
+        )
+
+
 async def test_offer_after_complete_is_queue_closed():
     async with ActorTestKit() as kit:
         q, out = _queue_to_seq(10, OverflowStrategy.fail, kit)
@@ -204,6 +225,21 @@ async def test_fail_overflow_fails_stream_and_reports_failure():
             await q.watch_completion()
         with pytest.raises(BufferOverflowError):
             await out
+
+
+async def test_fail_logs_the_overflow_at_error(caplog: pytest.LogCaptureFixture):
+    async with ActorTestKit() as kit:
+        q, out = _queue_to_seq(1, OverflowStrategy.fail, kit)
+        with caplog.at_level("ERROR", logger="ohra.stream.queue"):
+            assert await q.offer(1) == Enqueued
+            await q.offer(2)
+        with pytest.raises(BufferOverflowError):
+            await out
+        assert any(
+            r.levelname == "ERROR"
+            and "Failing because buffer is full and overflowStrategy is: [Fail]" in r.getMessage()
+            for r in caplog.records
+        )
 
 
 async def test_fail_fails_the_stream_and_the_completion():

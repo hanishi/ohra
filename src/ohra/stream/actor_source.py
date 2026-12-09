@@ -199,6 +199,11 @@ class _ActorRefSource[T]:
                 )
                 self._buffer.clear()
             case OverflowStrategy.fail | OverflowStrategy.backpressure:
+                if self._overflow_strategy is OverflowStrategy.fail:  # Pekko's Fail(ErrorLevel)
+                    _log.error(
+                        "Failing because buffer is full and overflowStrategy is: [Fail] in %s",
+                        self.ref,
+                    )
                 self._fail(
                     BufferOverflowError(
                         f"Buffer overflow (max capacity was: {self._buffer_size})!"

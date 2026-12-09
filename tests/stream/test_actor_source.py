@@ -167,6 +167,21 @@ async def test_fail_fails_the_stream_with_buffer_overflow():
             await q.pull()
 
 
+async def test_fail_logs_the_overflow_at_error(caplog: pytest.LogCaptureFixture):
+    async with ActorTestKit() as kit:
+        ref, q = run(kit, 1, OverflowStrategy.fail)
+        with caplog.at_level("ERROR", logger="ohra.stream.actor_source"):
+            ref.tell(1)
+            ref.tell(2)
+            with pytest.raises(BufferOverflowError):
+                await q.pull()
+        assert any(
+            r.levelname == "ERROR"
+            and "Failing because buffer is full and overflowStrategy is: [Fail]" in r.getMessage()
+            for r in caplog.records
+        )
+
+
 async def test_overflow_fails_downstream_at_once_without_a_pull():
     async with ActorTestKit() as kit:
         (ref, terminated), q = (

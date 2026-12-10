@@ -31,6 +31,9 @@ class DurableProducerQueue:
         confirmation_qualifier: ConfirmationQualifier
         timestamp_millis: TimestampMillis
 
+        def __hash__(self) -> int:
+            return hash(self.seq_nr)  # Pekko's hashCode is the seqNr's only
+
         def with_confirmation_qualifier(
             self, qualifier: ConfirmationQualifier
         ) -> DurableProducerQueue.MessageSent[A]:
@@ -124,11 +127,5 @@ class DurableProducerQueue:
     )
 
 
-for _cls in (
-    DurableProducerQueue.State,
-    DurableProducerQueue.MessageSent,
-    DurableProducerQueue.StoreMessageSentAck,
-):
-    Serialization.register(
-        _cls, f"delivery.DurableProducerQueue.{_cls.__qualname__.split('.')[-1]}"
-    )
+for _cls in (DurableProducerQueue.State, DurableProducerQueue.MessageSent):
+    Serialization.register(_cls, f"delivery.{_cls.__qualname__}")

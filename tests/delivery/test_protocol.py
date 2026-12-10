@@ -54,7 +54,12 @@ def test_a_request_confirming_past_its_window_is_refused() -> None:
 def test_flow_control_messages_are_dead_letter_suppressed() -> None:
     assert all(
         isinstance(m, DeadLetterSuppression)
-        for m in (Request(1, 2, True, False), Resend(1), Ack(1))
+        for m in (
+            Request(1, 2, True, False),
+            Resend(1),
+            Ack(1),
+            SM("p", 1, "a", True, False, _Ref("x")),
+        )
     )
 
 
@@ -137,10 +142,35 @@ def test_the_wire_messages_round_trip() -> None:
     reg_out = rt(reg)
     assert isinstance(reg_out, ProducerController.RegisterConsumer)
     assert reg_out.consumer_controller.path == ref.path  # pyright: ignore[reportUnknownMemberType]
-    assert rt(
-        DurableProducerQueue.StoreMessageSentAck(4)
-    ) == DurableProducerQueue.StoreMessageSentAck(4)
     sent = MessageSent(1, Payload(1), True, "q", 7)
     assert rt(sent) == sent
     state = State(3, 1, {"q": (1, 7)}, (MessageSent(2, Payload(2), False, "q", 8),))
     assert rt(state) == state
+
+
+def test_wire_manifests_are_pinned() -> None:
+    ref = _Ref("pekko://sys/user/pc")
+    reg: ProducerController.RegisterConsumer[Any] = ProducerController.RegisterConsumer(ref)
+    sent = MessageSent(1, "a", False, NQ, 0)
+    expected = {
+        "delivery.ConsumerController.SequencedMessage": SM("p", 1, "a", True, False, ref),
+        "delivery.Request": Request(1, 2, True, False),
+        "delivery.Resend": Resend(1),
+        "delivery.Ack": Ack(1),
+        "delivery.ProducerController.RegisterConsumer": reg,
+        "delivery.DurableProducerQueue.MessageSent": sent,
+        "delivery.DurableProducerQueue.State": State.empty(),
+    }
+    for manifest, value in expected.items():
+        wire = Serialization.encode(value, lambda r: r.path)
+        assert isinstance(wire, dict)
+        assert wire["$type"] == manifest
+
+
+def test_highest_confirmed_seq_nr_never_decreases() -> None:
+    s = State.empty().confirmed(5, "q1", 0).confirmed(2, "q2", 0)
+    assert s.highest_confirmed_seq_nr == 5
+
+
+def test_message_sent_hashes_by_seq_nr_whatever_the_payload() -> None:
+    assert hash(MessageSent(1, ["a"], False, NQ, 0)) == hash(MessageSent(1, "b", True, "q", 9))

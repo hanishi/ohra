@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Final
 
+from ..eventstream import DeadLetterSuppression
 from ..ref import ActorRef
 from ..remote.serialization import Serialization
 from . import producer_controller
@@ -41,7 +42,7 @@ class ConsumerController:
         """Stop after the messages already delivered are confirmed."""
 
     @dataclass(frozen=True, slots=True)
-    class SequencedMessage[A]:
+    class SequencedMessage[A](DeadLetterSuppression):
         """The message the producer controller sends to the consumer controller."""
 
         producer_id: str
@@ -77,5 +78,6 @@ class ConsumerController:
 
 
 Serialization.register(
-    ConsumerController.SequencedMessage, "delivery.ConsumerController.SequencedMessage"
+    ConsumerController.SequencedMessage,
+    f"delivery.{ConsumerController.SequencedMessage.__qualname__}",
 )

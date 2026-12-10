@@ -12,7 +12,7 @@ Every chapter opens the same way: **the problem** it solves, **the idea** in pla
 
 ## At a glance
 
-Each layer is a set of actors and uses only the layers under it. The core runtime knows nothing about the network. Remoting makes a ref point at another process. The cluster, the singleton, sharding and Distributed Data are actors that talk to their peers through remoting. Persistence, streams and management sit beside them, used by whoever needs them. An arrow reads "uses".
+Each layer is a set of actors and uses only the layers under it. The core runtime knows nothing about the network. Remoting makes a ref point at another process. The cluster, the singleton, sharding and Distributed Data are actors that talk to their peers through remoting. Persistence, streams, reliable delivery and management sit beside them, used by whoever needs them. An arrow reads "uses".
 
 ```mermaid
 flowchart TB
@@ -24,6 +24,7 @@ flowchart TB
   remoting["<b>Remoting</b><br/>RemoteRef, @remotable JSON frames, TCP"]
   persistence["<b>Persistence</b><br/>latest state, write then install"]
   streams["<b>Streams</b><br/>Source, Flow, Sink, actor stages"]
+  delivery["<b>Reliable delivery</b><br/>producer and consumer controllers"]
   runtime["<b>Actor runtime</b><br/>cells, behaviors, supervision, timers, receptionist, coordinated shutdown"]
   mgmt --> membership
   sharding -- coordinator runs as --> singleton
@@ -35,6 +36,7 @@ flowchart TB
   remoting --> runtime
   persistence --> runtime
   streams --> runtime
+  delivery --> runtime
 ```
 
 | Layer | Package | Apache Pekko module |
@@ -48,6 +50,7 @@ flowchart TB
 | Persistence | `persistence.py` | persistence-typed (durable state) |
 | Management, bootstrap, discovery | `management/`, `discovery.py` | pekko-management |
 | Streams | `stream/` | stream, stream-typed |
+| Reliable delivery | `delivery/` | actor-typed (delivery) |
 
 ## Contents
 
@@ -65,6 +68,7 @@ flowchart TB
 12. [Testing](12-testing.md)
 13. [Streams](13-streams.md)
 14. [Distributed Data](14-distributed-data.md)
+15. [Reliable delivery](15-reliable-delivery.md)
 
 Appendices
 

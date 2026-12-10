@@ -1,6 +1,7 @@
-"""The pieces of Apache Pekko's TestConsumer (TestConsumer.scala) and TestDurableProducerQueue
-(TestDurableProducerQueue.scala) that the delivery tests share. Test modules import it as a module
-(``from . import support``)."""
+"""Apache Pekko's TestConsumer (TestConsumer.scala), TestProducer (TestProducer.scala),
+TestProducerWithAsk (TestProducerWithAsk.scala) and TestDurableProducerQueue
+(TestDurableProducerQueue.scala), which the delivery tests share. Test modules import it as a
+module (``from . import support``), so pytest never collects its ``Test*`` names."""
 
 from __future__ import annotations
 
@@ -15,9 +16,12 @@ from ohra import (
     Behaviors,
     ConsumerController,
     DurableProducerQueue,
+    ProducerController,
     SupervisorStrategy,
+    TimerScheduler,
 )
 from ohra.remote.serialization import Serialization
+from ohra.result import Failure, Success, Try
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,3 +141,303 @@ def test_durable_producer_queue[A](
     return Behaviors.supervise(setup).on_failure(
         SupervisorStrategy.restart_with_backoff(delay, delay, 0.0)
     )
+
+
+_TRACE = 5  # Pekko's trace level, below DEBUG
+
+
+class TestConsumer:
+    """Pekko's ``TestConsumer``: confirms each delivered ``Job``, at once or after 10 ms, fails on
+    a duplicate, and at ``end_seq_nr`` replies ``Collected`` and stops."""
+
+    @dataclass(frozen=True, slots=True)
+    class JobDelivery:
+        msg: Job
+        confirm_to: ActorRef[ConsumerController.Confirmed]
+        producer_id: str
+        seq_nr: int
+
+    @dataclass(frozen=True, slots=True)
+    class SomeAsyncJob:
+        msg: Job
+        confirm_to: ActorRef[ConsumerController.Confirmed]
+        producer_id: str
+        seq_nr: int
+
+    type Command = TestConsumer.JobDelivery | TestConsumer.SomeAsyncJob
+
+    @dataclass(frozen=True, slots=True)
+    class Collected:
+        producer_ids: frozenset[str]
+        message_count: int
+
+    DEFAULT_CONSUMER_DELAY: Final = 0.010
+
+    @staticmethod
+    def apply(
+        delay: float,
+        end_seq_nr: int,
+        end_reply_to: ActorRef[TestConsumer.Collected],
+        controller: ActorRef[ConsumerController.Start[Job]],
+    ) -> Behavior[TestConsumer.Command]:
+        @Behaviors.setup
+        def setup(ctx: ActorContext[TestConsumer.Command]) -> Behavior[TestConsumer.Command]:
+            def adapt(d: ConsumerController.Delivery[Job]) -> TestConsumer.Command:
+                return TestConsumer.JobDelivery(d.message, d.confirm_to, d.producer_id, d.seq_nr)
+
+            controller.tell(ConsumerController.Start(ctx.message_adapter(adapt)))
+
+            def active(
+                processed: frozenset[tuple[str, int]], message_count: int
+            ) -> Behavior[TestConsumer.Command]:
+                @Behaviors.receive
+                def on_message(
+                    ctx: ActorContext[TestConsumer.Command], m: TestConsumer.Command
+                ) -> Behavior[TestConsumer.Command]:
+                    match m:
+                        case TestConsumer.JobDelivery(msg, confirm_to, producer_id, seq_nr):
+                            ctx.log.log(_TRACE, "SeqNr [%s] was delivered to consumer.", seq_nr)
+                            # confirmation can be later, asynchronously
+                            job = TestConsumer.SomeAsyncJob(msg, confirm_to, producer_id, seq_nr)
+                            if delay == 0:
+                                ctx.self.tell(job)
+                            else:
+                                # schedule to simulate slow consumer; Pekko's 10 ms, not `delay`
+                                me = ctx.self
+                                ctx.system.scheduler.schedule_once(0.010, lambda: me.tell(job))
+                            return Behaviors.same
+                        case TestConsumer.SomeAsyncJob(_, confirm_to, producer_id, seq_nr):
+                            # when replacing producer the seqNr may start from 1 again
+                            clean_processed = (
+                                frozenset(p for p in processed if p[0] != producer_id)
+                                if seq_nr == 1
+                                else processed
+                            )
+                            if (producer_id, seq_nr) in clean_processed:
+                                raise RuntimeError(
+                                    f"Received duplicate [({producer_id},{seq_nr})]"
+                                )
+                            ctx.log.info("processed [%s] from [%s]", seq_nr, producer_id)
+                            confirm_to.tell(ConsumerController.CONFIRMED)
+
+                            if seq_nr >= end_seq_nr:
+                                ctx.log.debug("End at [%s]", seq_nr)
+                                end_reply_to.tell(
+                                    TestConsumer.Collected(
+                                        frozenset(p for p, _ in processed), message_count + 1
+                                    )
+                                )
+                                return Behaviors.stopped()
+                            return active(
+                                clean_processed | {(producer_id, seq_nr)}, message_count + 1
+                            )
+
+                return on_message
+
+            return active(frozenset(), 0)
+
+        return setup
+
+
+@dataclass(frozen=True, slots=True)
+class _Tick:
+    pass
+
+
+_TICK: Final = _Tick()
+
+
+class TestProducer:
+    """Pekko's ``TestProducer``: sends ``Job("msg-n")`` on each ``RequestNext``, at once when
+    ``delay`` is 0, else on the next tick of a ``delay`` timer."""
+
+    @dataclass(frozen=True, slots=True)
+    class RequestNext:
+        send_to: ActorRef[Job]
+
+    type Command = TestProducer.RequestNext | _Tick
+
+    DEFAULT_PRODUCER_DELAY: Final = 0.020
+
+    @staticmethod
+    def apply(
+        delay: float, producer_controller: ActorRef[ProducerController.Start[Job]]
+    ) -> Behavior[TestProducer.Command]:
+        @Behaviors.setup
+        def setup(ctx: ActorContext[TestProducer.Command]) -> Behavior[TestProducer.Command]:
+            def adapt(req: ProducerController.RequestNext[Job]) -> TestProducer.Command:
+                return TestProducer.RequestNext(req.send_next_to)
+
+            producer_controller.tell(ProducerController.Start(ctx.message_adapter(adapt)))
+
+            if delay == 0:
+                return _active_no_delay(1)  # simulate fast producer
+
+            def with_timers(
+                timers: TimerScheduler[TestProducer.Command],
+            ) -> Behavior[TestProducer.Command]:
+                timers.start_timer_with_fixed_delay(_TICK, _TICK, delay)
+                return _idle(0)
+
+            return Behaviors.with_timers(with_timers)
+
+        return setup
+
+
+def _idle(n: int) -> Behavior[TestProducer.Command]:
+    @Behaviors.receive_message
+    def on_message(msg: TestProducer.Command) -> Behavior[TestProducer.Command]:
+        match msg:
+            case _Tick():
+                return Behaviors.same
+            case TestProducer.RequestNext(send_to):
+                return _active(n + 1, send_to)
+
+    return on_message
+
+
+def _active(n: int, send_to: ActorRef[Job]) -> Behavior[TestProducer.Command]:
+    @Behaviors.receive
+    def on_message(
+        ctx: ActorContext[TestProducer.Command], msg: TestProducer.Command
+    ) -> Behavior[TestProducer.Command]:
+        match msg:
+            case _Tick():
+                _send_message(n, send_to, ctx)
+                return _idle(n)
+            case TestProducer.RequestNext():
+                raise RuntimeError("Unexpected RequestNext, already got one.")
+
+    return on_message
+
+
+def _active_no_delay(n: int) -> Behavior[TestProducer.Command]:
+    @Behaviors.receive
+    def on_message(
+        ctx: ActorContext[TestProducer.Command], msg: TestProducer.Command
+    ) -> Behavior[TestProducer.Command]:
+        match msg:
+            case TestProducer.RequestNext(send_to):
+                _send_message(n, send_to, ctx)
+                return _active_no_delay(n + 1)
+            case _:  # receivePartial
+                return Behaviors.unhandled
+
+    return on_message
+
+
+def _send_message(n: int, send_to: ActorRef[Job], ctx: ActorContext[Any]) -> None:
+    msg = f"msg-{n}"
+    ctx.log.info("sent %s", msg)
+    send_to.tell(Job(msg))
+
+
+@dataclass(frozen=True, slots=True)
+class _Confirmed:
+    seq_nr: int
+
+
+@dataclass(frozen=True, slots=True)
+class _AskTimeout:
+    pass
+
+
+class TestProducerWithAsk:
+    """Pekko's ``TestProducerWithAsk``: on each tick after a ``RequestNext``, asks
+    ``MessageWithConfirmation(Job("msg-n"))`` and tells ``reply_probe`` the confirmed seqNr."""
+
+    @dataclass(frozen=True, slots=True)
+    class RequestNext:
+        ask_to: ActorRef[ProducerController.MessageWithConfirmation[Job]]
+
+    type Command = TestProducerWithAsk.RequestNext | _Tick | _Confirmed | _AskTimeout
+
+    ASK_TIMEOUT: Final = 10.0
+
+    @staticmethod
+    def apply(
+        delay: float,
+        reply_probe: ActorRef[int],
+        producer_controller: ActorRef[ProducerController.Start[Job]],
+    ) -> Behavior[TestProducerWithAsk.Command]:
+        @Behaviors.setup
+        def setup(
+            ctx: ActorContext[TestProducerWithAsk.Command],
+        ) -> Behavior[TestProducerWithAsk.Command]:
+            def adapt(req: ProducerController.RequestNext[Job]) -> TestProducerWithAsk.Command:
+                return TestProducerWithAsk.RequestNext(req.ask_next_to)
+
+            producer_controller.tell(ProducerController.Start(ctx.message_adapter(adapt)))
+
+            def with_timers(
+                timers: TimerScheduler[TestProducerWithAsk.Command],
+            ) -> Behavior[TestProducerWithAsk.Command]:
+                timers.start_timer_with_fixed_delay(_TICK, _TICK, delay)
+                return _ask_idle(0, reply_probe)
+
+            return Behaviors.with_timers(with_timers)
+
+        return setup
+
+
+def _ask_idle(n: int, reply_probe: ActorRef[int]) -> Behavior[TestProducerWithAsk.Command]:
+    @Behaviors.receive
+    def on_message(
+        ctx: ActorContext[TestProducerWithAsk.Command], msg: TestProducerWithAsk.Command
+    ) -> Behavior[TestProducerWithAsk.Command]:
+        match msg:
+            case _Tick():
+                return Behaviors.same
+            case TestProducerWithAsk.RequestNext(send_to):
+                return _ask_active(n + 1, reply_probe, send_to)
+            case _Confirmed(seq_nr):
+                reply_probe.tell(seq_nr)
+                return Behaviors.same
+            case _AskTimeout():
+                ctx.log.warning("Timeout")
+                return Behaviors.same
+
+    return on_message
+
+
+def _ask_active(
+    n: int,
+    reply_probe: ActorRef[int],
+    send_to: ActorRef[ProducerController.MessageWithConfirmation[Job]],
+) -> Behavior[TestProducerWithAsk.Command]:
+    @Behaviors.receive
+    def on_message(
+        ctx: ActorContext[TestProducerWithAsk.Command], msg: TestProducerWithAsk.Command
+    ) -> Behavior[TestProducerWithAsk.Command]:
+        match msg:
+            case _Tick():
+                msg_text = f"msg-{n}"
+                ctx.log.info("sent %s", msg_text)
+
+                def adapt(result: Try[int]) -> TestProducerWithAsk.Command:
+                    match result:
+                        case Success(seq_nr):
+                            return _Confirmed(seq_nr)
+                        case Failure():
+                            return _AskTimeout()
+
+                ctx.ask(
+                    send_to,
+                    lambda ask_reply_to: ProducerController.MessageWithConfirmation(
+                        Job(msg_text), ask_reply_to
+                    ),
+                    adapt,
+                    TestProducerWithAsk.ASK_TIMEOUT,
+                )
+                return _ask_idle(n, reply_probe)
+            case TestProducerWithAsk.RequestNext():
+                raise RuntimeError("Unexpected RequestNext, already got one.")
+            case _Confirmed(seq_nr):
+                ctx.log.info("Reply Confirmed [%s]", seq_nr)
+                reply_probe.tell(seq_nr)
+                return Behaviors.same
+            case _AskTimeout():
+                ctx.log.warning("Timeout")
+                return Behaviors.same
+
+    return on_message

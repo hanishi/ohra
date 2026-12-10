@@ -165,16 +165,16 @@ class StashBuffer[T]:
     def unstash_all(self, behavior: Behavior[T]) -> Behavior[T]:
         """Process the stashed messages, in order, with ``behavior`` before any new message.
 
-        Messages stashed during the replay stay in the buffer. Behaves like
-        ``Behaviors.same`` once the buffer is empty."""
+        Messages stashed during the replay stay in the buffer. With nothing stashed, the
+        actor just becomes ``behavior``."""
         return Unstash(self._messages, behavior)
 
     def unstash(
         self, behavior: Behavior[T], number_of_messages: int, wrap: Callable[[T], T]
     ) -> Behavior[T]:
         """Like ``unstash_all``, but process at most ``number_of_messages`` from the head,
-        each passed through ``wrap`` first. The rest stay stashed. Behaves like
-        ``Behaviors.same`` once the buffer is empty, as ``unstash_all`` does."""
+        each passed through ``wrap`` first. The rest stay stashed. With nothing
+        stashed, the actor just becomes ``behavior``, as with ``unstash_all``."""
         count = min(number_of_messages, len(self._messages))  # fixed now, as in Pekko
         return Unstash(self._messages, behavior, count=count, wrap=wrap)
 

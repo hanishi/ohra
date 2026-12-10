@@ -864,7 +864,9 @@ class ActorCell[T]:
         finally:
             self._replays.pop()
         if isinstance(b, Stopped):
-            # as Pekko's unstashRestToDeadLetters, once per window in progress, innermost first
+            # Pekko's unstashRestToDeadLetters, once per window in progress, innermost first.
+            # The windowed case is Pekko's; unstash_all also drains messages stashed during
+            # the replay, where Pekko's take(size) covers only those present at the call.
             for w in reversed(windows):
                 if w.count is None:
                     self._dead_letters(msgs)  # unstash_all: everything left

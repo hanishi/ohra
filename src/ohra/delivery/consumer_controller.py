@@ -179,7 +179,10 @@ def _enforce_local_consumer(ref: ActorRef[Any]) -> None:
 
 class _RetryTimer:
     """Pekko's RetryTimer: ``Retry`` at ``min_backoff``, the interval growing by half each time
-    it fires with nothing received, up to ``max_backoff``. One per consumer controller."""
+    it fires with nothing received, up to ``max_backoff``. One per consumer controller.
+
+    A mutable helper on purpose, as Pekko's RetryTimer is: one per controller, rebuilt when the
+    controller restarts. The one exception to state-as-parameters."""
 
     __slots__ = ("_interval", "_max_backoff", "_timers", "min_backoff")
 

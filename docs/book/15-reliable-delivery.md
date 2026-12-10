@@ -1,0 +1,344 @@
+# 15. Reliable delivery
+
+## The problem
+
+A `tell` is delivered at most once. On one node a message is lost only when its actor has stopped or its mailbox is full; across nodes it is also lost when the connection drops, the peer restarts, or the link is quarantined. Most messages can live with that, as the sender asks again or the next message makes up for it. Some cannot: a payment to book, an order to ship, a job that must run.
+
+Knowing that a message reached the other node, or the other actor's mailbox, is not enough either. The actor may fail right after, before it has done the work. Only the receiver can say when a message has been processed, so delivery that does not lose messages needs its help.
+
+A fast sender has the opposite problem. Nothing in a `tell` slows it down, so the messages pile up in the receiver's mailbox, or in the connection's buffer, until something gives.
+
+## The idea
+
+Two actors sit between the producer and the consumer. The producer sends to a **producer controller**, and the consumer receives from a **consumer controller**. The producer controller numbers each message and keeps it until the consumer controller says it has been processed. The consumer controller hands the messages over one at a time, in order, and waits for the consumer to **confirm** each one before it hands over the next.
+
+The consumer controller drives the flow. It tells the producer controller how many messages it may send, the **flow control window**, and asks for more as the consumer confirms them. The producer controller tells the producer each time it may send one more message, so a fast producer waits for a slow consumer instead of burying it. A lost message shows up as a gap in the numbers, or as silence, and the consumer controller asks for the missing messages again; duplicates are dropped by their numbers.
+
+As long as neither side crashes, every message is processed once, in the order it was sent. `ohra.delivery` is Apache Pekko's reliable delivery, point to point: one producer and one consumer. Work pulling and sharding are not ported yet.
+
+## A first example
+
+A producer of Fibonacci numbers and a consumer that processes them. It is Pekko's `PointToPointDocExample`, in [`examples/reliable_delivery/fibonacci.py`](../../examples/reliable_delivery/fibonacci.py), where the consumer also tells each number it processed to `processed`, so that a test can see them:
+
+```python
+import uuid
+from dataclasses import dataclass
+
+from ohra import (
+    ActorContext,
+    ActorRef,
+    Behavior,
+    Behaviors,
+    ConsumerController,
+    ProducerController,
+)
+
+
+@dataclass(frozen=True)
+class FibonacciNumber:
+    n: int
+    value: int
+
+
+# the producer
+
+
+@dataclass(frozen=True)
+class WrappedRequestNext:
+    r: ProducerController.RequestNext[FibonacciNumber]
+
+
+def fibonacci_producer(
+    producer_controller: ActorRef[ProducerController.Command[FibonacciNumber]],
+) -> Behavior[WrappedRequestNext]:
+    @Behaviors.setup
+    def setup(ctx: ActorContext[WrappedRequestNext]) -> Behavior[WrappedRequestNext]:
+        request_next_adapter = ctx.message_adapter(WrappedRequestNext)
+        producer_controller.tell(ProducerController.Start(request_next_adapter))
+        return fibonacci(0, 1, 0)
+
+    return setup
+
+
+def fibonacci(n: int, b: int, a: int) -> Behavior[WrappedRequestNext]:
+    @Behaviors.receive
+    def on_message(
+        ctx: ActorContext[WrappedRequestNext], msg: WrappedRequestNext
+    ) -> Behavior[WrappedRequestNext]:
+        ctx.log.info("Generated fibonacci %s: %s", n, a)
+        msg.r.send_next_to.tell(FibonacciNumber(n, a))
+        if n == 1000:
+            return Behaviors.stopped()
+        return fibonacci(n + 1, a + b, b)
+
+    return on_message
+
+
+# the consumer
+
+
+@dataclass(frozen=True)
+class WrappedDelivery:
+    d: ConsumerController.Delivery[FibonacciNumber]
+
+
+def fibonacci_consumer(
+    consumer_controller: ActorRef[ConsumerController.Command[FibonacciNumber]],
+    processed: ActorRef[FibonacciNumber],
+) -> Behavior[WrappedDelivery]:
+    @Behaviors.setup
+    def setup(ctx: ActorContext[WrappedDelivery]) -> Behavior[WrappedDelivery]:
+        delivery_adapter = ctx.message_adapter(WrappedDelivery)
+        consumer_controller.tell(ConsumerController.Start(delivery_adapter))
+
+        @Behaviors.receive
+        def on_message(
+            ctx: ActorContext[WrappedDelivery], msg: WrappedDelivery
+        ) -> Behavior[WrappedDelivery]:
+            match msg:
+                case WrappedDelivery(ConsumerController.Delivery(number, confirm_to)):
+                    ctx.log.info("Processed fibonacci %s: %s", number.n, number.value)
+                    processed.tell(number)
+                    confirm_to.tell(ConsumerController.CONFIRMED)
+                    return Behaviors.same
+
+        return on_message
+
+    return setup
+
+
+# connecting the two
+
+
+def guardian(processed: ActorRef[FibonacciNumber]) -> Behavior[None]:
+    @Behaviors.setup
+    def setup(ctx: ActorContext[None]) -> Behavior[None]:
+        consumer_controller: ActorRef[ConsumerController.Command[FibonacciNumber]] = ctx.spawn(
+            ConsumerController.apply(), "consumerController"
+        )
+        ctx.spawn(fibonacci_consumer(consumer_controller, processed), "consumer")
+
+        producer_id = f"fibonacci-{uuid.uuid4()}"
+        producer_controller: ActorRef[ProducerController.Command[FibonacciNumber]] = ctx.spawn(
+            ProducerController.apply(producer_id), "producerController"
+        )
+        ctx.spawn(fibonacci_producer(producer_controller), "producer")
+
+        consumer_controller.tell(
+            ConsumerController.RegisterToProducerController(producer_controller)
+        )
+        return Behaviors.empty
+
+    return setup
+```
+
+- **`ProducerController.Start(request_next_adapter)`** starts the producer side. The producer controller answers with a `RequestNext` each time the producer may send one message, and the producer sends it to the `RequestNext`'s `send_next_to`. Until the next `RequestNext` it sends nothing more; this is the flow control. The adapter wraps the `RequestNext` in the producer's own message, `WrappedRequestNext`.
+- **`ConsumerController.Start(delivery_adapter)`** starts the consumer side. Each message arrives wrapped in a `Delivery`, with the message, a `confirm_to` ref, the producer's id and the sequence number.
+- **`confirm_to.tell(ConsumerController.CONFIRMED)`** says the message has been processed. The consumer controller delivers nothing more until it gets it, and the producer controller keeps the message until then, to send again if it is lost.
+- **`RegisterToProducerController(producer_controller)`** connects the two controllers. Here both are spawned by one guardian; across nodes, the ref goes to the other side in an ordinary message, or through the [receptionist](02-actor-system.md#receptionist).
+- **`ConsumerController.apply()` and `ProducerController.apply(producer_id)`** take their message type, `A`, from the annotation of the variable they are assigned to, as `Topic.apply` does. `producer_id` names the producer in each `Delivery`.
+
+The producer stops after the number for `n == 1000`, and its producer controller still delivers what it holds. The test, [`test_fibonacci.py`](../../examples/reliable_delivery/test_fibonacci.py), checks that every number arrives once, in order:
+
+```python
+from fibonacci import FibonacciNumber, guardian
+from ohra.testkit import ActorTestKit, TestProbe
+
+
+async def test_every_number_is_processed_once_in_order(testkit: ActorTestKit):
+    processed: TestProbe[FibonacciNumber] = testkit.create_test_probe()
+    testkit.spawn(guardian(processed.ref))
+
+    numbers = await processed.receive_messages(1001)
+    a, b = 0, 1
+    for n, number in enumerate(numbers):
+        assert number == FibonacciNumber(n, a)
+        a, b = b, a + b
+```
+
+`pytest examples/reliable_delivery` prints `2 passed`.
+
+> **Coming from Apache Pekko**
+>
+> - The API is actor-typed's `pekko.actor.typed.delivery` in snake_case: `ProducerController`, `ConsumerController` and `DurableProducerQueue`, each with its messages nested in it, importable from `ohra` and `ohra.delivery`.
+> - `ProducerController[A](producerId, durableQueueBehavior = None)` is `ProducerController.apply(producer_id)`, and `ConsumerController[A]()` is `ConsumerController.apply()`, each taking `A` from the annotation. `ConsumerController.Confirmed`, an object, is the value `ConsumerController.CONFIRMED`.
+> - The settings are frozen dataclasses passed to `apply`, with durations in seconds, not `pekko.reliable-delivery` in the config.
+> - Only point to point is ported: there is no `WorkPullingProducerController`, `ShardingProducerController` or `ShardingConsumerController` yet, and large messages are not chunked. [Appendix B](appendix-deviations.md) has the full list.
+
+## How it works
+
+### The protocol
+
+The producer controller wraps each message in a `SequencedMessage` with a sequence number, from 1 up with no gaps, and sends it to the consumer controller. The consumer controller answers with a `Request`: the highest number confirmed so far, and the highest it may be sent. The first message goes without waiting for a `Request`, and the consumer controller answers it with a window of `flow_control_window` messages, 50 by default. Then it asks for more each time half of the window has been confirmed:
+
+```mermaid
+sequenceDiagram
+  participant P as producer
+  participant PC as producer controller
+  participant CC as consumer controller
+  participant C as consumer
+  P->>PC: Start(producer)
+  C->>CC: Start(deliver_to)
+  CC->>PC: RegisterConsumer(consumer controller)
+  PC->>P: RequestNext(1)
+  P->>PC: message 1, to send_next_to
+  PC->>CC: SequencedMessage(1, first)
+  CC->>PC: Request(confirmed 0, up to 50)
+  CC->>C: Delivery(1)
+  PC->>P: RequestNext(2)
+  P->>PC: message 2
+  PC->>CC: SequencedMessage(2)
+  Note over CC: stashed until 1 is confirmed
+  PC->>P: RequestNext(3)
+  C->>CC: Confirmed
+  CC->>PC: Request(confirmed 1, up to 50)
+  CC->>C: Delivery(2)
+  Note over CC,PC: at 25 confirmed, Request(confirmed 25, up to 75)
+```
+
+The producer controller sends a `RequestNext` as long as the window has room. When it has sent up to the requested number it stops asking, and the producer waits until the next `Request` makes room. The consumer controller stashes the messages that arrive while the consumer works on one, up to `flow_control_window` of them, and hands them over one at a time.
+
+The producer controller keeps every message it has sent until a `Request` or an `Ack` confirms it, and drops it then. So the window also bounds how many messages it holds in memory.
+
+### The producer side
+
+`ProducerController.apply(producer_id, durable_queue_behavior=None, settings=None)` is the producer controller's behavior. The producer sends it `Start(producer)`, where `producer` is a ref for `RequestNext`, usually a message adapter. A `RequestNext` has:
+
+- **`send_next_to`**: tell one message here. It is a ref of the message type, `A`.
+- **`ask_next_to`**: or send one `MessageWithConfirmation(message, reply_to)` here, to be told when it has been handled ([below](#ask-from-the-producer)).
+- **`producer_id`**, **`current_seq_nr`** and **`confirmed_seq_nr`**: the producer's id, the number the next message will get, and the highest confirmed so far.
+
+The producer sends one message for each `RequestNext`. A message sent when there is no demand fails the producer controller. A `Start` from a new producer replaces the old one, and the new one is sent a `RequestNext` if one was outstanding, so a restarted producer can carry on. The producer and its controller must be on the same node: a `Start` that replaces the producer with a ref to another node fails the producer controller with `ValueError`, and with a first `Start` from another node, the producer controller fails when it sends the `RequestNext`, which cannot cross nodes.
+
+### Ask from the producer
+
+Sending to `ask_next_to` instead of `send_next_to` gets a reply: the message's sequence number, once the consumer has confirmed it. With a [durable queue](#the-durable-queue), the reply comes once the message is stored, which may be before the consumer has processed it. This is [`test_ask.py`](../../examples/reliable_delivery/test_ask.py), with probes for the producer and the consumer, which shows the messages each side gets:
+
+```python
+from ohra import ActorRef, ConsumerController, ProducerController
+from ohra.testkit import ActorTestKit, TestProbe
+
+
+async def test_ask_next_to_replies_once_the_consumer_confirmed(testkit: ActorTestKit):
+    consumer: TestProbe[ConsumerController.Delivery[str]] = testkit.create_test_probe()
+    consumer_controller: ActorRef[ConsumerController.Command[str]] = testkit.spawn(
+        ConsumerController.apply()
+    )
+    consumer_controller.tell(ConsumerController.Start(consumer.ref))
+
+    producer: TestProbe[ProducerController.RequestNext[str]] = testkit.create_test_probe()
+    producer_controller: ActorRef[ProducerController.Command[str]] = testkit.spawn(
+        ProducerController.apply("p-1")
+    )
+    producer_controller.tell(ProducerController.Start(producer.ref))
+    producer_controller.tell(ProducerController.RegisterConsumer(consumer_controller))
+
+    request = await producer.receive_message()
+    assert (request.current_seq_nr, request.confirmed_seq_nr) == (1, 0)
+    replies: TestProbe[int] = testkit.create_test_probe()
+    request.ask_next_to.tell(ProducerController.MessageWithConfirmation("hello", replies.ref))
+
+    delivery = await consumer.receive_message()
+    assert (delivery.message, delivery.producer_id, delivery.seq_nr) == ("hello", "p-1", 1)
+    delivery.confirm_to.tell(ConsumerController.CONFIRMED)
+    await replies.expect_message(1)
+```
+
+An actor asks with `ctx.ask(request.ask_next_to, lambda reply_to: ProducerController.MessageWithConfirmation(msg, reply_to), adapt, timeout)`; `TestProducerWithAsk` in [`tests/delivery/support.py`](../../tests/delivery/support.py) is one. The reply does not replace the `RequestNext`: the producer still waits for the next one before it sends again. A message sent with `ask_next_to` is marked for an `Ack`, so the consumer controller tells the producer controller as soon as it is confirmed, without waiting for the next `Request`.
+
+### The consumer side
+
+`ConsumerController.apply(service_key=None, settings=None)` is the consumer controller's behavior. The consumer sends it `Start(deliver_to)`, and gets each message as a `Delivery(message, confirm_to, producer_id, seq_nr)`. It confirms with `confirm_to.tell(ConsumerController.CONFIRMED)`, at once or later, after some work of its own: the next `Delivery` comes only after the confirmation. Messages that arrive before the `Start` are stashed and delivered after it.
+
+The consumer controller watches the consumer and stops when it stops. A `Start` from a new consumer replaces the old one, so a consumer that restarts can send `Start` again. A consumer that confirms its last message and stops in the same handler loses that `Confirmed`: ohra handles the watch notification ahead of the queued `Confirmed` (see the bullet on a watched actor's `Terminated` in [appendix B](appendix-deviations.md)), so the controller stops having acked only the previous seqNr, an `ask_next_to` reply never comes, and the last message is delivered again to the next consumer controller. Don't stop the consumer in the handler that confirms; stop the consumer controller with `DeliverThenStop`, or let the confirmation be processed first. `DeliverThenStop()` stops the consumer controller once the messages it has received are delivered and confirmed. The consumer and its controller must be on the same node: a `Start` with a ref to another node fails the consumer controller with `ValueError`.
+
+### Connecting the two
+
+The producer controller needs to know where to send. Either side can make the connection:
+
+- **`ConsumerController.RegisterToProducerController(producer_controller)`**, told to the consumer controller, which sends `ProducerController.RegisterConsumer(self)` to the producer controller, and sends it again on its retry timer until the first message arrives.
+- **`ProducerController.RegisterConsumer(consumer_controller)`**, told to the producer controller directly, as the test above does.
+
+It is the application's job to get the ref from one side to the other: in an ordinary message, or through the receptionist. `ConsumerController.apply(service_key)` registers the consumer controller with the receptionist under that key. The producer controller sends nothing before it has both its `Start` and a consumer controller, so either may come first.
+
+Neither controller watches the other. To recover from a crash on one side, watch the other side's controller and connect a new one:
+
+- **A new consumer controller.** On `RegisterConsumer` from a new consumer controller, the producer controller sends it every message not yet confirmed, starting again from the first of them. Some may already have been processed by the old consumer.
+- **A new producer controller.** Its first message is marked first, and the consumer controller follows it from that message on, dropping the old producer. The new producer controller starts from sequence number 1 unless a durable queue gives it its state back.
+
+### Lost messages
+
+Lost messages are found and resent by the consumer controller's requests, never pushed by the producer controller on its own, except the first:
+
+- **A gap.** A message with a higher number than expected makes the consumer controller send `Resend(from_seq_nr)` and drop everything until the missing message arrives. The producer controller sends again every unconfirmed message from that number on.
+- **Silence.** While it waits for messages, the consumer controller sends its last `Request` again every `resend_interval_min` seconds, 2 by default, and the interval grows by half each time nothing arrives, up to `resend_interval_max`, 30. The producer controller answers a repeated `Request` by sending its unconfirmed messages again. So a lost last message, or a lost `Request`, is made up for.
+- **The first message.** Until the first message is confirmed, the producer controller sends it again every `durable_queue_resend_first_interval` seconds, 1 by default, since there is no `Request` yet to repeat.
+- **Duplicates.** A message whose number was already received is dropped by the consumer controller.
+
+With `only_flow_control=True` in the consumer controller's settings, lost messages are not resent. The producer controller learns it from the first `Request`, and from then on keeps nothing once a message is sent; the messages sent before that `Request` are kept until it comes. A gap is delivered as it is. Flow control still works. This suits a producer and a consumer on the same node, where messages are lost only when an actor stops.
+
+### Across nodes
+
+The producer controller and the consumer controller may be on different nodes, with the producer next to its controller and the consumer next to its own. Their messages (`SequencedMessage`, `Request`, `Resend`, `Ack` and `RegisterConsumer`) are registered for remoting, and the producer's messages cross inside `SequencedMessage`, so their type must be `@remotable` ([chapter 4](04-remoting.md)). One that is not fails the producer controller with `SerializationError` when it sends it, and the producer controller stops. [`tests/delivery/test_reliable_delivery_remote.py`](../../tests/delivery/test_reliable_delivery_remote.py) runs both across two nodes, and drops what one node sends to the other for a while, to show the messages being resent.
+
+### Delivery semantics
+
+As long as neither the producer nor the consumer crashes, the messages reach the consumer in the order they were sent to the producer controller, without loss or duplicates: effectively once, with no deduplication of your own.
+
+The unconfirmed messages are in the producer controller's memory. If the producer's process crashes, they are lost. A [durable queue](#the-durable-queue) keeps them, and a producer controller started again with the same queue sends them again. Some may have been processed already, when the crash came after the confirmation but before the queue had stored it, so delivery is at least once.
+
+If the consumer crashes, a new consumer controller registered with the same producer controller gets every unconfirmed message again, and the old consumer may have processed some of them. That is at least once too.
+
+### The durable queue
+
+`ProducerController.apply(producer_id, durable_queue_behavior)` spawns the durable queue as its child `durable`, watches it, and asks it for its state before it starts. With the state loaded, it sends the unconfirmed messages again before it asks the producer for new ones. The queue speaks `DurableProducerQueue`'s protocol:
+
+| Message | Sent | Reply |
+|---|---|---|
+| `LoadState(reply_to)` | once, when the producer controller starts | the `State` |
+| `StoreMessageSent(sent, reply_to)` | before each message is sent; `sent` is a `MessageSent(seq_nr, message, ack, confirmation_qualifier, timestamp_millis)` | `StoreMessageSentAck(stored_seq_nr)` once stored |
+| `StoreMessageConfirmed(seq_nr, confirmation_qualifier, timestamp_millis)` | when the confirmed number goes up | none |
+
+The producer controller asks with a timeout of `durable_queue_request_timeout` seconds and asks again on a timeout, so `StoreMessageSent` may come twice for one message and the queue should store it once. After `durable_queue_retry_attempts` attempts it fails with `TimeoutError`. If the queue stops, the producer controller fails too. `StoreMessageConfirmed` is not waited for: the confirmation is stored behind, which is where a duplicate after a crash comes from.
+
+`State(current_seq_nr, highest_confirmed_seq_nr, confirmed_seq_nr, unconfirmed)` is what the queue holds, and `State.empty()` is the state of a new producer. Its `add_message_sent`, `confirmed` and `cleanup` return the state after a store, a confirmation and a cleanup, as a queue applies them. The confirmation qualifier is `DurableProducerQueue.NO_QUALIFIER` for point to point.
+
+ohra ships no durable queue implementation yet; one on durable state is to come. `test_durable_producer_queue` in [`tests/delivery/support.py`](../../tests/delivery/support.py), Pekko's `TestDurableProducerQueue`, is an in-memory one that the tests use. A durable queue costs a store before every message, so use one only where losing the unconfirmed messages on a crash is not acceptable.
+
+### Settings
+
+`ProducerController.Settings`, with Pekko's defaults:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `durable_queue_request_timeout` | `3.0` | seconds to wait for the durable queue's reply before asking again |
+| `durable_queue_retry_attempts` | `10` | attempts before the producer controller fails |
+| `durable_queue_resend_first_interval` | `1.0` | seconds between two sends of the first message, until it is confirmed |
+
+`ConsumerController.Settings`, with Pekko's defaults:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `flow_control_window` | `50` | messages in flight between the controllers; more are requested when half of the window has been confirmed |
+| `resend_interval_min` | `2.0` | seconds before the first repeated `Request` when nothing arrives |
+| `resend_interval_max` | `30.0` | the longest interval between two repeated `Request`s |
+| `only_flow_control` | `False` | do not resend lost messages, only control the flow |
+
+Each `apply` takes its settings as an argument, and `None` means the defaults:
+
+```python
+from ohra import Behavior, ConsumerController
+
+settings = ConsumerController.Settings(flow_control_window=20, resend_interval_min=0.5)
+consumer_controller: Behavior[ConsumerController.Command[str]] = ConsumerController.apply(
+    settings=settings
+)
+```
+
+### Limits
+
+Each message crosses as one frame, as every message does, so it has to fit in remoting's 16 MiB frame, and a large one holds up the connection, heartbeats included, while it is written. Pekko can split large messages into chunks; ohra does not, so send a key to data stored elsewhere instead.
+
+---
+
+[← Distributed Data](14-distributed-data.md) · [Contents](README.md) · [Appendix A: Apache Pekko names →](appendix-pekko-names.md)

@@ -277,6 +277,28 @@ def _backing_off(b: Behavior[Any] | None) -> _Supervisor[Any] | None:
 _STOPPED: Behavior[Any] = Stopped()
 
 
+class _Window:
+    """One unstash being replayed: ``remaining`` of its count (Pekko's ``take(min(n, size))``,
+    fixed when it opens) and the ``wrap`` it passes each message through."""
+
+    __slots__ = ("count", "remaining", "wrap")
+
+    def __init__(
+        self, msgs: deque[Any], count: int | None, wrap: Callable[[Any], Any] | None
+    ) -> None:
+        self.remaining = len(msgs) if count is None else min(count, len(msgs))
+        self.count = count
+        self.wrap = wrap
+
+
+@dataclass(eq=False, slots=True)
+class _Replay:
+    """A replay in progress on ``msgs``: its windows, innermost last."""
+
+    msgs: deque[Any]
+    windows: list[_Window]
+
+
 class ActorCell[T]:
     def __init__(
         self,
@@ -313,6 +335,8 @@ class ActorCell[T]:
         self.terminated = False
         # a _POISON sits in _user: it takes no capacity and is never evicted
         self._poisoned = False
+        # the replays in progress, innermost last; see _replay
+        self._replays: list[_Replay | None] = []
         self._initial = behavior
         self._behavior: Behavior[T] = behavior
         self._last_live: Behavior[T] | None = None
@@ -766,13 +790,29 @@ class ActorCell[T]:
         return started
 
     async def _unstash(self, b: Behavior[T], u: Unstash[T]) -> Behavior[T]:
+        replay = self._replays[-1] if self._replays else None
+        if (
+            replay is not None
+            and replay.msgs is u.messages
+            and not u.signals
+            and not u.stop_after
+            and u.held is None
+        ):
+            # a replayed message unstashes again from the buffer being replayed: the replay in
+            # progress takes this window next, before the rest of its own (see _replay)
+            replay.windows.append(_Window(u.messages, u.count, u.wrap))
+            return b
         if u.held is not None:
             u.held.answered = b  # what a resume during the replay below goes back to
-        for sig in u.signals:
-            if isinstance(b, Stopped):
-                break
-            b = await self._signal(b, sig)
-        b = await self._replay(b, u.messages)
+        self._replays.append(None)  # an unstash from a signal here does not join an outer replay
+        try:
+            for sig in u.signals:
+                if isinstance(b, Stopped):
+                    break
+                b = await self._signal(b, sig)
+        finally:
+            self._replays.pop()
+        b = await self._replay(b, u.messages, u.count, u.wrap)
         if u.stop_after and not isinstance(b, Stopped):
             self._poisoned = True
             self._user.appendleft(_POISON)
@@ -789,32 +829,62 @@ class ActorCell[T]:
             return await self._deliver(b, POISON_PILL)
         return _STOPPED
 
-    async def _replay(self, b: Behavior[T], msgs: deque[Any]) -> Behavior[T]:
+    async def _replay(
+        self,
+        b: Behavior[T],
+        msgs: deque[Any],
+        count: int | None = None,
+        wrap: Callable[[Any], Any] | None = None,
+    ) -> Behavior[T]:
         """Deliver as many messages as are queued now, in order, so messages added meanwhile
         stay queued. If the actor stops midway, the rest become dead letters.
 
-        Each is taken from the live buffer, as in Pekko's StashBufferImpl.unstash: a replayed
-        message that unstashes again drains what is left, and this replay then stops."""
-        for _ in range(len(msgs)):
-            if isinstance(b, Stopped) or not msgs:
-                break
-            msg = msgs.popleft()
-            if msg is _POISON:
-                b = await self._poison(b)
-            elif isinstance(msg, Signal):  # a Terminated stashed by a backoff
-                b = await self._signal(b, msg)
-            else:
-                b = await self._deliver(b, msg)
+        Each is taken from the live buffer, as in Pekko's StashBufferImpl.unstash. A replayed
+        message whose handler unstashes again from the same buffer opens a window of its own,
+        which is replayed first, then this one goes on with what is left of its count, as
+        Pekko's nested interpretUnstashedMessages. The windows are a stack, not a recursion,
+        so a chain of them (each message unstashing the next) is as deep as one."""
+        replay = _Replay(msgs, [_Window(msgs, count, wrap)])
+        windows = replay.windows
+        self._replays.append(replay)
+        try:
+            while windows and not isinstance(b, Stopped):
+                w = windows[-1]
+                if w.remaining <= 0 or not msgs:
+                    windows.pop()
+                    continue
+                w.remaining -= 1
+                msg = msgs.popleft()
+                if msg is _POISON:
+                    b = await self._poison(b)
+                elif isinstance(msg, Signal):  # a Terminated stashed by a backoff
+                    b = await self._signal(b, msg)
+                else:
+                    b = await self._deliver(b, msg if w.wrap is None else w.wrap(msg))
+        finally:
+            self._replays.pop()
         if isinstance(b, Stopped):
-            self._dead_letters(msgs)
+            # Pekko's unstashRestToDeadLetters, once per window in progress, innermost first.
+            # The windowed case is Pekko's; unstash_all also drains messages stashed during
+            # the replay, where Pekko's take(size) covers only those present at the call.
+            for w in reversed(windows):
+                if w.count is None:
+                    self._dead_letters(msgs)  # unstash_all: everything left
+                else:  # the rest of the window, wrapped
+                    self._dead_letters(msgs, min(w.remaining, len(msgs)), w.wrap)
         return b
 
-    def _dead_letters(self, msgs: deque[Any]) -> None:
-        """Empty ``msgs`` into dead letters. A queued stop or signal is not a message: it goes
-        quietly."""
-        while msgs:
+    def _dead_letters(
+        self,
+        msgs: deque[Any],
+        limit: int | None = None,
+        wrap: Callable[[Any], Any] | None = None,
+    ) -> None:
+        """Empty ``msgs`` (or its first ``limit``) into dead letters, each passed through
+        ``wrap``. A queued stop or signal is not a message: it goes quietly."""
+        for _ in range(len(msgs) if limit is None else limit):
             if (msg := msgs.popleft()) is not _POISON and not isinstance(msg, Signal):
-                self.system.dead_letter(_sent(msg), self.ref)
+                self.system.dead_letter(_sent(msg if wrap is None else wrap(msg)), self.ref)
 
     async def _deliver(self, b: Behavior[T], msg: Any) -> Behavior[T]:
         if isinstance(b, _Supervisor):

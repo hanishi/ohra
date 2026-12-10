@@ -19,7 +19,7 @@
 | `Behaviors.setup(ctx => ...)` | `@Behaviors.setup` on a `def`, or the call form; the same for `receive`, `receive_message` and `receive_signal` |
 | (none) | `ctx.timers`, the same scheduler `with_timers` hands out, so one `setup` needs no timer factory layer |
 | `Behaviors.withTimers`, `TimerScheduler.startSingleTimer / startTimerWithFixedDelay / cancel / cancelAll / isTimerActive` | same, snake_case |
-| `Behaviors.withStash`, `StashBuffer.stash / unstashAll / size / isEmpty / isFull`, `StashOverflowException` | same, snake_case; `StashOverflowError` |
+| `Behaviors.withStash`, `StashBuffer.stash / unstashAll / unstash / clear / size / isEmpty / isFull`, `StashOverflowException` | same, snake_case; `StashOverflowError` |
 | `MailboxSelector.bounded(capacity)` passed to `spawn` | same, plus `overflow="drop_new" \| "drop_old" \| "fail"` |
 | (none) | `await ref.offer(msg)`: `tell` that waits for room on a full bounded mailbox |
 | `ClusterSharding.init(Entity(key)(create))` | `ctx.spawn(Sharding.init(Entity(key, create)), name)`; single node |
@@ -65,6 +65,19 @@
 | `Topic.Publish(message)`, `Topic.Subscribe(subscriber)`, `Topic.Unsubscribe(subscriber)`, `Topic.GetTopicStats(replyTo)` | same names, `reply_to` |
 | `Topic.TopicStats.localSubscriberCount` / `topicInstanceCount` | `local_subscriber_count` / `topic_instance_count` |
 | `Topic.create(messageClass, topicName)` | `Topic.create(message_class, topic_name)`, its `T` taken from the class |
+| `pekko.actor.typed.delivery` | `ohra.delivery`; its three names are in `ohra` too |
+| `ProducerController[A](producerId, durableQueueBehavior, settings)` | `ProducerController.apply(producer_id, durable_queue_behavior=None, settings=None)`, its `A` taken from the annotation; Pekko's `None` queue is `None` |
+| `ProducerController.Command[A]`, `ConsumerController.Command[A]`, `DurableProducerQueue.Command[A]` | same names, as type aliases of unions of the same messages as Pekko's |
+| `ProducerController.Start(producer)`, `RequestNext(producerId, currentSeqNr, confirmedSeqNr, sendNextTo, askNextTo)`, `MessageWithConfirmation(message, replyTo)`, `RegisterConsumer(consumerController)` | same names, nested in `ProducerController`: `RequestNext(producer_id, current_seq_nr, confirmed_seq_nr, send_next_to, ask_next_to)`, `MessageWithConfirmation(message, reply_to)`, `RegisterConsumer(consumer_controller)` |
+| `ProducerController.Settings`, `pekko.reliable-delivery.producer-controller.durable-queue.request-timeout / retry-attempts / resend-first-interval`, `withDurableQueueRequestTimeout / withDurableQueueRetryAttempts / withDurableQueueResendFirstInterval` | `ProducerController.Settings(durable_queue_request_timeout=3.0, durable_queue_retry_attempts=10, durable_queue_resend_first_interval=1.0)`, a frozen dataclass in seconds, passed to `apply`; `dataclasses.replace` for the `with` methods |
+| `ConsumerController[A]()`, `ConsumerController[A](serviceKey)`, `ConsumerController[A](settings)`, `ConsumerController[A](serviceKey, settings)` | `ConsumerController.apply(service_key=None, settings=None)`, its `A` taken from the annotation |
+| `ConsumerController.Start(deliverTo)`, `Delivery(message, confirmTo, producerId, seqNr)`, `RegisterToProducerController(producerController)`, `DeliverThenStop()`, `SequencedMessage(producerId, seqNr, message, first, ack)(producerController)` | same names, nested in `ConsumerController`: `Start(deliver_to)`, `Delivery(message, confirm_to, producer_id, seq_nr)`, `RegisterToProducerController(producer_controller)`, `DeliverThenStop()`, `SequencedMessage(producer_id, seq_nr, message, first, ack, producer_controller)` |
+| `ConsumerController.Confirmed` | `ConsumerController.CONFIRMED`, the value of the class `ConsumerController.Confirmed` |
+| `ConsumerController.Settings`, `pekko.reliable-delivery.consumer-controller.flow-control-window / resend-interval-min / resend-interval-max / only-flow-control` | `ConsumerController.Settings(flow_control_window=50, resend_interval_min=2.0, resend_interval_max=30.0, only_flow_control=False)`, a frozen dataclass in seconds, passed to `apply` |
+| `DurableProducerQueue.LoadState(replyTo)`, `StoreMessageSent(sent, replyTo)`, `StoreMessageSentAck(storedSeqNr)`, `StoreMessageConfirmed(seqNr, confirmationQualifier, timestampMillis)` | same names, nested in `DurableProducerQueue`: `LoadState(reply_to)`, `StoreMessageSent(sent, reply_to)`, `StoreMessageSentAck(stored_seq_nr)`, `StoreMessageConfirmed(seq_nr, confirmation_qualifier, timestamp_millis)` |
+| `DurableProducerQueue.State(currentSeqNr, highestConfirmedSeqNr, confirmedSeqNr, unconfirmed)`, `State.empty`, `addMessageSent`, `confirmed`, `cleanup` | `DurableProducerQueue.State(current_seq_nr, highest_confirmed_seq_nr, confirmed_seq_nr, unconfirmed)`, `State.empty()`, `add_message_sent`, `confirmed`, `cleanup` |
+| `DurableProducerQueue.MessageSent(seqNr, message, ack, confirmationQualifier, timestampMillis)`, `withConfirmationQualifier`, `withTimestampMillis`, `NoQualifier` | `DurableProducerQueue.MessageSent(seq_nr, message, ack, confirmation_qualifier, timestamp_millis)`, `with_confirmation_qualifier`, `with_timestamp_millis`, `NO_QUALIFIER` |
+| `chunk-large-messages`, `ChunkedMessage`, `EventSourcedProducerQueue`, `WorkPullingProducerController`, `ShardingProducerController`, `ShardingConsumerController` | not ported |
 | `ClusterSingleton(system).init(SingletonActor(behavior, "name"))`, `withStopMessage`, `withSettings` | same, `with_stop_message`, `with_settings`; returns the proxy ref |
 | `ClusterSingletonSettings` / `ClusterSingletonManagerSettings` (`removal-margin`, `hand-over-retry-interval`, `min-number-of-hand-over-retries`, `singleton-identification-interval`, `buffer-size`, `role`) | `ClusterSingletonSettings` with the same fields in snake_case, seconds; `withRole`/`withNoRole` are `with_role`/`with_no_role`, and `role` is `str | None` |
 | `CoordinatedShutdown(system).addTask(phase, name)(task)` | `CoordinatedShutdown(system).add_task(phase, name, task)`; `add_actor_termination_task`, `run(reason)`, `shutdown_reason`, `timeout(phase)`, `total_timeout` |
@@ -199,4 +212,4 @@
 
 ---
 
-[← Distributed Data](14-distributed-data.md) · [Contents](README.md) · [Appendix B: Known deviations from Apache Pekko →](appendix-deviations.md)
+[← Reliable delivery](15-reliable-delivery.md) · [Contents](README.md) · [Appendix B: Known deviations from Apache Pekko →](appendix-deviations.md)

@@ -628,4 +628,4 @@ The sharding coordinator ([chapter 7](07-sharding.md#sharding-across-nodes)) and
 
 ---
 
-[← Streams](13-streams.md) · [Contents](README.md) · [Appendix A: Apache Pekko names →](appendix-pekko-names.md)
+[← Streams](13-streams.md) · [Contents](README.md) · [Reliable delivery →](15-reliable-delivery.md)

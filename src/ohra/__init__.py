@@ -123,6 +123,7 @@ from .cluster.sbr import (
 from .cluster.receptionist import ClusterReceptionistSettings
 from .cluster.singleton import ClusterSingleton, ClusterSingletonSettings, SingletonActor
 from .context import ActorContext
+from .delivery import ConsumerController, DurableProducerQueue, ProducerController
 from .discovery import ConfigServiceDiscovery, Lookup, Resolved, ResolvedTarget, ServiceDiscovery
 from .coordinated_shutdown import (
     ActorSystemTerminateReason,
@@ -268,6 +269,7 @@ __all__ = [
     "ClusterSingleton",
     "ClusterSingletonSettings",
     "ConfigServiceDiscovery",
+    "ConsumerController",
     "CoordinatedShutdown",
     "CoordinatedShutdownSettings",
     "CurrentClusterState",
@@ -283,6 +285,7 @@ __all__ = [
     "PrepareForFullClusterShutdown",
     "DownAll",
     "Dropped",
+    "DurableProducerQueue",
     "Entity",
     "EntityContext",
     "EntityRef",
@@ -349,6 +352,7 @@ __all__ = [
     "PoolRouter",
     "PostStop",
     "PreRestart",
+    "ProducerController",
     "PubSub",
     "ReachabilityChanged",
     "ReachabilityEvent",

@@ -631,5 +631,53 @@ async def test_a_queued_terminated_reaches_the_restarted_behavior():
         await probe.expect_terminated(old_child)  # the parent has been sent the death notice
         released.set()
         new_child = await probe.receive_message()  # the restart's setup, before the death
-        assert new_child != old_child
+        assert isinstance(new_child, ActorRef) and new_child != old_child
         await probe.expect_message(("terminated", old_child))
+
+
+async def _rewatching_run(command: str) -> list[object]:
+    """The watcher is held, ``x`` stops, then ``command`` is handled ahead of the queued death;
+    returns what the watcher reports between the two fence messages."""
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[object] = testkit.create_test_probe()
+        x = testkit.spawn(Behaviors.ignore)
+
+        @Behaviors.setup
+        def setup(ctx: ActorContext[Any]) -> Behavior[Any]:
+            ctx.watch_with(x, "first")
+
+            async def on_message(ctx: ActorContext[Any], msg: Any) -> Behavior[Any]:
+                match msg:
+                    case Hold(released):
+                        probe.ref.tell("held")
+                        await released.wait()
+                    case "rewatch":
+                        ctx.watch_with(x, "second")
+                    case "unwatch-rewatch":
+                        ctx.unwatch(x)
+                        ctx.watch_with(x, "third")
+                    case _:
+                        probe.ref.tell(msg)
+                return Behaviors.same
+
+            return Behaviors.receive(on_message)
+
+        watcher = testkit.spawn(setup)
+        released = await hold(watcher, probe)
+        await testkit.stop(x)
+        watcher.tell(command)
+        watcher.tell("fence")  # the queued death lands behind it
+        released.set()
+        await probe.expect_message("fence")
+        watcher.tell("fence2")  # behind every death the command could have queued
+        return [await probe.receive_message() for _ in range(2)]
+
+
+async def test_watching_a_dead_actor_again_keeps_the_first_queued_death():
+    """Pekko's DeathWatch.terminatedQueuedFor: a death is recorded only if not already
+    recorded, so a second watch_with before the first death is handled adds no delivery."""
+    assert await _rewatching_run("rewatch") == ["first", "fence2"]
+
+
+async def test_unwatch_then_watch_with_delivers_only_the_new_message():
+    assert await _rewatching_run("unwatch-rewatch") == ["third", "fence2"]

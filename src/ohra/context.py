@@ -73,7 +73,8 @@ class ActorContext[T]:
 
     def watch(self, ref: ActorRef[Any]) -> None:
         """Receive Terminated (or ChildFailed for a failed child) as a signal when ref stops.
-        Leaving that signal unhandled fails this actor with DeathPactError."""
+        Leaving that signal unhandled fails this actor with DeathPactError. It is handled after
+        the messages already in the mailbox, as in Pekko."""
         self._cell.watch(ref, None)
 
     def watch_with(self, ref: ActorRef[Any], msg: T) -> None:
@@ -83,6 +84,7 @@ class ActorContext[T]:
         self._cell.watch(ref, (msg,))
 
     def unwatch(self, ref: ActorRef[Any]) -> None:
+        """Stop watching ref; a Terminated or watch_with message not yet handled never arrives."""
         self._cell.unwatch(ref)
 
     # --- async integration ----------------------------------------------------

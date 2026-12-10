@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from ohra import (
     ActorContext,
@@ -338,3 +340,228 @@ async def test_a_timer_started_in_post_stop_never_fires():
         ref = testkit.spawn(behavior)
         await testkit.stop(ref)
         await manual_time.expect_no_message_for(3.0, dead)
+
+
+# --- unstash(behavior, n, wrap) and clear ----------------------------------------------
+
+
+@dataclass(frozen=True)
+class Msg:
+    s: str
+
+
+@dataclass(frozen=True)
+class Unstashed:
+    cmd: Any
+
+
+class Stash:
+    pass
+
+
+class UnstashSome:
+    pass
+
+
+@dataclass(frozen=True)
+class GetProcessed:
+    reply_to: ActorRef[list[str]]
+
+
+@dataclass(frozen=True)
+class GetStashSize:
+    reply_to: ActorRef[int]
+
+
+type FewCmd = Msg | Unstashed | Stash | UnstashSome | GetProcessed | GetStashSize
+
+
+def unstash_a_few() -> Behavior[FewCmd]:
+    """StashSpec's immutableStash: Unstash takes two at a time, wrapped in Unstashed."""
+
+    def with_stash(ctx: ActorContext[FewCmd], buffer: StashBuffer[FewCmd]) -> Behavior[FewCmd]:
+        def active(processed: tuple[str, ...]) -> Behavior[FewCmd]:
+            @Behaviors.receive_message
+            def on_message(cmd: FewCmd) -> Behavior[FewCmd]:
+                match cmd:
+                    case Msg(s):
+                        return active((*processed, s))
+                    case GetProcessed(reply_to):
+                        reply_to.tell(list(processed))
+                        return Behaviors.same
+                    case Stash():
+                        return stashing(processed)
+                    case GetStashSize(reply_to):
+                        reply_to.tell(0)
+                        return Behaviors.same
+                    case _:
+                        return Behaviors.unhandled
+
+            return on_message
+
+        def stashing(processed: tuple[str, ...]) -> Behavior[FewCmd]:
+            @Behaviors.receive_message
+            def on_message(cmd: FewCmd) -> Behavior[FewCmd]:
+                match cmd:
+                    case Msg() | GetProcessed():
+                        buffer.stash(cmd)
+                        return Behaviors.same
+                    case GetStashSize(reply_to):
+                        reply_to.tell(buffer.size)
+                        return Behaviors.same
+                    case UnstashSome():
+                        return unstash_next(processed)
+                    case _:
+                        return Behaviors.unhandled
+
+            return on_message
+
+        def unstash_next(processed: tuple[str, ...]) -> Behavior[FewCmd]:
+            if buffer.is_empty:
+                return active(processed)
+            ctx.self.tell(UnstashSome())  # continue unstashing until the buffer is empty
+            return buffer.unstash(unstashing(processed), 2, Unstashed)
+
+        def unstashing(processed: tuple[str, ...]) -> Behavior[FewCmd]:
+            @Behaviors.receive_message
+            def on_message(cmd: FewCmd) -> Behavior[FewCmd]:
+                match cmd:
+                    case Unstashed(Msg(s)):
+                        return unstashing((*processed, s))
+                    case Unstashed(GetProcessed(reply_to)):
+                        reply_to.tell(list(processed))
+                        return Behaviors.same
+                    case Msg() | GetProcessed():
+                        buffer.stash(cmd)
+                        return Behaviors.same
+                    case UnstashSome():
+                        return unstash_next(processed)
+                    case _:
+                        return Behaviors.unhandled
+
+            return on_message
+
+        return active(())
+
+    return Behaviors.setup(lambda ctx: Behaviors.with_stash(10, lambda b: with_stash(ctx, b)))
+
+
+async def test_unstash_a_few_at_a_time():
+    """StashSpec "support unstash a few at a time"."""
+    async with ActorSystem(unstash_a_few(), "t") as system:
+        system.tell(Msg("a"))
+        system.tell(Msg("b"))
+        system.tell(Msg("c"))
+        system.tell(Stash())
+        system.tell(Msg("d"))
+        system.tell(Msg("e"))
+        system.tell(Msg("f"))
+        assert await system.ask(GetStashSize, timeout=1) == 3
+        system.tell(UnstashSome())
+        system.tell(Msg("g"))  # might arrive in the middle of the unstashing
+        # a GetProcessed is stashed until all is unstashed
+        assert await system.ask(GetProcessed, timeout=1) == ["a", "b", "c", "d", "e", "f", "g"]
+
+
+async def test_unstash_one_with_behaviors_same_when_switching():
+    """StashSpec "work with Behaviors.same when switching Behavior while unstashing one"."""
+    seen: list[str] = []
+
+    def with_stash(buffer: StashBuffer[str]) -> Behavior[str]:
+        @Behaviors.receive_message
+        def expecting_a(msg: str) -> Behavior[str]:
+            if msg != "a":
+                seen.append(f"unexpected [{msg}] when expecting [a]")
+                return Behaviors.stopped
+            seen.append(msg)
+            return buffer.unstash(expecting_b, 1, lambda m: m)
+
+        @Behaviors.receive_message
+        def expecting_b(msg: str) -> Behavior[str]:
+            if msg not in ("b1", "b2"):
+                seen.append(f"unexpected [{msg}] when expecting [b]")
+                return Behaviors.stopped
+            seen.append(msg)
+            return buffer.unstash(Behaviors.same, 1, lambda m: m)
+
+        buffer.stash("a")
+        buffer.stash("b1")
+        buffer.stash("b2")
+        return buffer.unstash(expecting_a, 1, lambda m: m)
+
+    def first(msg: str) -> Behavior[str]:
+        if msg != "unstash":
+            seen.append(f"unexpected [{msg}] in first Behavior")
+            return Behaviors.stopped
+        return Behaviors.with_stash(10, with_stash)
+
+    async with ActorTestKit() as kit:
+        ref = kit.spawn(Behaviors.receive_message(first))
+        ref.tell("unstash")
+        await eventually(lambda: seen == ["a", "b1", "b2"])
+
+
+async def run_stash_scenario(
+    capacity: int, setup: Callable[[StashBuffer[Any]], Behavior[Any]], expect: Callable[[], bool]
+) -> None:
+    async with ActorTestKit() as kit:
+        kit.spawn(Behaviors.with_stash(capacity, setup))
+        await eventually(expect)
+
+
+async def test_unstash_wraps_each_message():
+    seen: list[int] = []
+
+    def setup(buffer: StashBuffer[int]) -> Behavior[int]:
+        buffer.stash(1)
+        buffer.stash(2)
+        return buffer.unstash(
+            Behaviors.receive_message(lambda m: (seen.append(m), Behaviors.same)[1]),
+            2,
+            lambda m: m * 10,
+        )
+
+    await run_stash_scenario(5, setup, lambda: seen == [10, 20])
+
+
+async def test_unstash_more_than_stashed_processes_all():
+    seen: list[str] = []
+
+    def setup(buffer: StashBuffer[str]) -> Behavior[str]:
+        buffer.stash("a")
+        buffer.stash("b")
+        return buffer.unstash(
+            Behaviors.receive_message(lambda m: (seen.append(m), Behaviors.same)[1]),
+            5,
+            lambda m: m,
+        )
+
+    await run_stash_scenario(5, setup, lambda: seen == ["a", "b"])
+
+
+async def test_messages_stashed_while_unstashing_wait_for_the_next_unstash():
+    seen: list[str] = []
+    buffers: list[StashBuffer[str]] = []
+
+    def setup(buffer: StashBuffer[str]) -> Behavior[str]:
+        buffers.append(buffer)
+
+        @Behaviors.receive_message
+        def again(msg: str) -> Behavior[str]:
+            seen.append(msg)
+            buffer.stash(msg)
+            return Behaviors.same
+
+        buffer.stash("a")
+        buffer.stash("b")
+        return buffer.unstash(again, 2, lambda m: m)
+
+    await run_stash_scenario(5, setup, lambda: seen == ["a", "b"] and buffers[0].size == 2)
+
+
+async def test_clear_empties_the_buffer():
+    buffer: StashBuffer[int] = StashBuffer(5)
+    for i in range(3):
+        buffer.stash(i)
+    buffer.clear()
+    assert buffer.size == 0 and buffer.is_empty

@@ -772,7 +772,7 @@ class ActorCell[T]:
             if isinstance(b, Stopped):
                 break
             b = await self._signal(b, sig)
-        b = await self._replay(b, u.messages)
+        b = await self._replay(b, u.messages, u.count, u.wrap)
         if u.stop_after and not isinstance(b, Stopped):
             self._poisoned = True
             self._user.appendleft(_POISON)
@@ -789,13 +789,19 @@ class ActorCell[T]:
             return await self._deliver(b, POISON_PILL)
         return _STOPPED
 
-    async def _replay(self, b: Behavior[T], msgs: deque[Any]) -> Behavior[T]:
+    async def _replay(
+        self,
+        b: Behavior[T],
+        msgs: deque[Any],
+        count: int | None = None,
+        wrap: Callable[[Any], Any] | None = None,
+    ) -> Behavior[T]:
         """Deliver as many messages as are queued now, in order, so messages added meanwhile
         stay queued. If the actor stops midway, the rest become dead letters.
 
         Each is taken from the live buffer, as in Pekko's StashBufferImpl.unstash: a replayed
         message that unstashes again drains what is left, and this replay then stops."""
-        for _ in range(len(msgs)):
+        for _ in range(len(msgs) if count is None else min(count, len(msgs))):
             if isinstance(b, Stopped) or not msgs:
                 break
             msg = msgs.popleft()
@@ -804,7 +810,7 @@ class ActorCell[T]:
             elif isinstance(msg, Signal):  # a Terminated stashed by a backoff
                 b = await self._signal(b, msg)
             else:
-                b = await self._deliver(b, msg)
+                b = await self._deliver(b, msg if wrap is None else wrap(msg))
         if isinstance(b, Stopped):
             self._dead_letters(msgs)
         return b

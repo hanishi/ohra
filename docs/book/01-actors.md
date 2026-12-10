@@ -331,7 +331,7 @@ A handler may return `Behaviors.supervise(...)`, so a state function can wrap it
 
 ### Timers and stash
 
-`ctx.timers` is the actor's `TimerScheduler`. Starting a timer with a key already in use cancels the old one, and a message from a cancelled timer that already reached the mailbox is dropped. A `StashBuffer` holds messages for later; `buffer.unstash_all(behavior)` replays them before any new one. One `setup` is enough to wire timers, a stash and state:
+`ctx.timers` is the actor's `TimerScheduler`. Starting a timer with a key already in use cancels the old one, and a message from a cancelled timer that already reached the mailbox is dropped. A `StashBuffer` holds messages for later; `buffer.unstash_all(behavior)` replays them before any new one. `buffer.unstash(behavior, n, wrap)` replays at most `n` from the head, each passed through `wrap` first (use `lambda m: m` for none), and leaves the rest stashed; `buffer.clear()` drops them all. One `setup` is enough to wire timers, a stash and state:
 
 ```python
 from ohra import ActorContext, StashBuffer

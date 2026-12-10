@@ -84,6 +84,8 @@ class Unstash[T](Behavior[T]):
     signals: tuple[Signal, ...] = ()
     stop_after: bool = False
     held: Held | None = None
+    count: int | None = None  # replay at most this many (StashBuffer.unstash); None is all
+    wrap: Callable[[Any], Any] | None = None  # applied to each user message replayed
 
 
 class StoreAnswer:
@@ -165,6 +167,17 @@ class StashBuffer[T]:
         Messages stashed during the replay stay in the buffer. Behaves like
         ``Behaviors.same`` once the buffer is empty."""
         return Unstash(self._messages, behavior)
+
+    def unstash(
+        self, behavior: Behavior[T], number_of_messages: int, wrap: Callable[[T], T]
+    ) -> Behavior[T]:
+        """Like ``unstash_all``, but process at most ``number_of_messages`` from the head,
+        each passed through ``wrap`` first. The rest stay stashed."""
+        return Unstash(self._messages, behavior, count=number_of_messages, wrap=wrap)
+
+    def clear(self) -> None:
+        """Drop every stashed message."""
+        self._messages.clear()
 
 
 @dataclass(frozen=True, eq=False, slots=True)

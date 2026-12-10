@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -15,9 +15,13 @@ from ohra import (
     Behavior,
     Behaviors,
     ChildFailed,
+    DeadLetter,
+    EventStream,
+    MailboxSelector,
     PostStop,
     Signal,
     SpawnProtocol,
+    StashBuffer,
     Terminated,
 )
 from ohra.testkit import ActorTestKit, TestProbe
@@ -108,7 +112,7 @@ async def test_watch_delivers_terminated_and_ctx_stop_drops_pending():
     async with ActorSystem(parent, "t") as system:
         system.tell(Spawn())
         system.tell(StopChild())
-        await system.ask(Events, timeout=1)
+        await eventually(lambda: "terminated child" in events)
         assert await system.ask(Events, timeout=1) == ["terminated child"]
 
 
@@ -318,3 +322,217 @@ async def test_unwatch_then_watch_with_another_message():
 
         testkit.spawn(watcher)
         await got.expect_message("second")
+
+
+# --- a watched actor's Terminated is queued behind the messages already in the mailbox, as
+# Pekko's DeathWatch.watchedActorTerminated does with self.tell(Terminated(...))
+
+
+@dataclass(frozen=True)
+class Hold:
+    """Holds the watcher in its handler until ``released`` is set, so messages pile up."""
+
+    released: asyncio.Event
+
+
+@dataclass(frozen=True)
+class Gone:
+    ref: ActorRef[Any]
+
+
+@dataclass(frozen=True)
+class Ping:
+    reply_to: ActorRef[str]
+
+
+@dataclass(frozen=True)
+class UnwatchIt:
+    pass
+
+
+@dataclass(frozen=True)
+class StopIt:
+    pass
+
+
+type WatcherCmd = Hold | Gone | Ping | UnwatchIt | StopIt | str
+
+
+def holding_watcher(
+    x: ActorRef[Any],
+    report: ActorRef[object],
+    *,
+    watch_with: bool = False,
+    handles_terminated: bool = True,
+) -> Behavior[WatcherCmd]:
+    """Watches ``x`` and reports what it gets to ``report``: messages as they are, and
+    ``"terminated"`` for a ``Terminated`` signal."""
+
+    @Behaviors.setup
+    def setup(ctx: ActorContext[WatcherCmd]) -> Behavior[WatcherCmd]:
+        if watch_with:
+            ctx.watch_with(x, Gone(x))
+        else:
+            ctx.watch(x)
+
+        async def on_message(
+            ctx: ActorContext[WatcherCmd], msg: WatcherCmd
+        ) -> Behavior[WatcherCmd]:
+            match msg:
+                case Hold(released):
+                    report.tell("held")
+                    await released.wait()
+                case Ping(reply_to):
+                    reply_to.tell("pong")
+                case UnwatchIt():
+                    ctx.unwatch(x)
+                case StopIt():
+                    return Behaviors.stopped()
+                case _:
+                    report.tell(msg)
+            return Behaviors.same
+
+        def on_signal(_ctx: ActorContext[WatcherCmd], sig: Signal) -> Behavior[WatcherCmd]:
+            if isinstance(sig, Terminated):
+                report.tell("terminated")
+                return Behaviors.same
+            return Behaviors.unhandled
+
+        receive = Behaviors.receive(on_message)
+        return receive.receive_signal(on_signal) if handles_terminated else receive
+
+    return setup
+
+
+async def hold(watcher: ActorRef[WatcherCmd], probe: TestProbe[object]) -> asyncio.Event:
+    """Holds ``watcher`` in its handler; set the event to release it."""
+    released = asyncio.Event()
+    watcher.tell(Hold(released))
+    await probe.expect_message("held")
+    return released
+
+
+async def test_terminated_comes_after_the_messages_already_queued():
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[object] = testkit.create_test_probe()
+        x = testkit.spawn(Behaviors.ignore)
+        watcher = testkit.spawn(holding_watcher(x, probe.ref))
+        released = await hold(watcher, probe)
+        watcher.tell("m1")
+        watcher.tell("m2")
+        await testkit.stop(x)  # its watchers have been sent the death notice
+        released.set()
+        assert await probe.receive_messages(3) == ["m1", "m2", "terminated"]
+
+
+async def test_a_watch_with_message_comes_after_the_messages_already_queued():
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[object] = testkit.create_test_probe()
+        x = testkit.spawn(Behaviors.ignore)
+        watcher = testkit.spawn(holding_watcher(x, probe.ref, watch_with=True))
+        released = await hold(watcher, probe)
+        watcher.tell("m1")
+        watcher.tell("m2")
+        await testkit.stop(x)  # its watchers have been sent the death notice
+        released.set()
+        assert await probe.receive_messages(3) == ["m1", "m2", Gone(x)]
+
+
+async def test_terminated_is_discarded_when_unwatched_between_the_notice_and_its_processing():
+    """Pekko's DeathWatchSpec, "discard Terminated when unwatched between sysmsg and
+    processing": the watcher does not handle Terminated, so delivering it would stop the
+    watcher with a death pact."""
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[object] = testkit.create_test_probe()
+        pongs: TestProbe[str] = testkit.create_test_probe()
+        x = testkit.spawn(Behaviors.ignore)
+        watcher = testkit.spawn(holding_watcher(x, probe.ref, handles_terminated=False))
+        released = await hold(watcher, probe)
+        await testkit.stop(x)  # its watchers have been sent the death notice
+        watcher.tell(UnwatchIt())
+        released.set()
+        watcher.tell(Ping(pongs.ref))
+        await pongs.expect_message("pong")
+        watcher.tell(Ping(pongs.ref))
+        await pongs.expect_message("pong")
+
+
+async def test_terminated_is_delivered_through_a_full_bounded_mailbox():
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[object] = testkit.create_test_probe()
+        x = testkit.spawn(Behaviors.ignore)
+
+        @Behaviors.setup
+        def parent(ctx: ActorContext[str]) -> Behavior[str]:
+            bounded = MailboxSelector.bounded(1)
+            probe.ref.tell(ctx.spawn(holding_watcher(x, probe.ref), "watcher", bounded))
+            return Behaviors.ignore
+
+        testkit.spawn(parent)
+        watcher = cast(ActorRef[WatcherCmd], await probe.receive_message())
+        released = await hold(watcher, probe)
+        watcher.tell("m1")  # the mailbox is full now
+        await testkit.stop(x)  # its watchers have been sent the death notice
+        released.set()
+        assert await probe.receive_messages(2) == ["m1", "terminated"]
+
+
+@dataclass(frozen=True)
+class StartStashing:
+    pass
+
+
+type Cmd = StartStashing | Gone
+
+
+async def test_a_stashed_watch_with_message_is_unstashed():
+    """Pekko's DeathWatchSpec, "stash watchWith termination message correctly": the watch_with
+    message is what the watcher stashes, and unstashing delivers it."""
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[object] = testkit.create_test_probe()
+        x = testkit.spawn(Behaviors.ignore)
+
+        @Behaviors.setup
+        def verifier(ctx: ActorContext[Cmd]) -> Behavior[Cmd]:
+            ctx.watch_with(x, Gone(x))
+
+            def stashing(stash: StashBuffer[Cmd]) -> Behavior[Cmd]:
+                @Behaviors.receive_message
+                def on_message(msg: Cmd) -> Behavior[Cmd]:
+                    stash.stash(msg)
+                    return stash.unstash_all(reporting)  # after one message, as Pekko's
+
+                return on_message
+
+            @Behaviors.receive_message
+            def reporting(msg: Cmd) -> Behavior[Cmd]:
+                probe.ref.tell(msg)
+                return Behaviors.same
+
+            @Behaviors.receive_message
+            def idle(msg: Cmd) -> Behavior[Cmd]:
+                probe.ref.tell("stashing")
+                return Behaviors.with_stash(1, stashing)
+
+            return idle
+
+        ref = testkit.spawn(verifier)
+        ref.tell(StartStashing())
+        await probe.expect_message("stashing")
+        await testkit.stop(x)
+        await probe.expect_message(Gone(x))
+
+
+async def test_a_watcher_stopping_with_a_queued_terminated_dead_letters_nothing_for_it():
+    async with ActorTestKit() as testkit:
+        dead: TestProbe[DeadLetter] = testkit.create_test_probe()
+        testkit.system.event_stream.tell(EventStream.Subscribe(DeadLetter, dead.ref))
+        probe: TestProbe[object] = testkit.create_test_probe()
+        x = testkit.spawn(Behaviors.ignore)
+        watcher = testkit.spawn(holding_watcher(x, probe.ref))
+        released = await hold(watcher, probe)
+        await testkit.stop(x)  # its watchers have been sent the death notice
+        watcher.tell(StopIt())
+        released.set()
+        await probe.expect_terminated(watcher)
+        await dead.expect_no_message(0.1)

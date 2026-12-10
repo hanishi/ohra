@@ -5,8 +5,6 @@ consumer's ``Collected``."""
 
 from __future__ import annotations
 
-import pytest
-
 from ohra import ActorRef, Behavior, ConsumerController, ProducerController
 from ohra.testkit import ActorTestKit, TestProbe
 
@@ -63,14 +61,6 @@ async def test_illustrate_point_to_point_usage() -> None:
     await with_delays(PRODUCER_DELAY, CONSUMER_DELAY)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,  # the reply probe's receive_messages timeout
-    reason="ohra handles a watched actor's Terminated (and a watch_with message) as a system "
-    "message, before the user messages already queued; Apache Pekko's watchedActorTerminated "
-    "enqueues it behind them. The TestConsumer confirms 42 and stops, so the consumer "
-    "controller stops before it reads Confirmed for 42, and the ask for 42 is never replied.",
-)
 async def test_illustrate_point_to_point_usage_with_ask() -> None:
     async with ActorTestKit() as testkit:
         consumer_end_probe: TestProbe[Collected] = testkit.create_test_probe()

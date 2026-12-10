@@ -672,6 +672,36 @@ async def test_a_stop_in_a_nested_unstash_dead_letters_the_rest_of_each_window()
         await probe.expect_terminated(ref)
 
 
+async def test_a_resumed_failure_in_a_nested_unstash_still_replays_the_rest_of_the_inner_window():
+    """A deviation (appendix B): a message of an inner window fails under a supervisor handed
+    to the outer unstash, which resumes, and ohra replays the rest of the inner window. Pekko's
+    UnstashException abandons the inner window and the outer one goes on with its own count,
+    here used up, so "a", "b" and "z" would all stay stashed."""
+    async with ActorTestKit() as kit:
+        probe: TestProbe[Any] = kit.create_test_probe()
+
+        def setup(buffer: StashBuffer[str]) -> Behavior[str]:
+            @Behaviors.receive_message
+            def inner(msg: str) -> Behavior[str]:
+                if msg == "boom":
+                    raise RuntimeError("boom")
+                probe.ref.tell(buffer.size if msg == "end" else msg)
+                return Behaviors.same
+
+            # "open" opens an inner window of 3, whose first message, "boom", fails
+            first = Behaviors.receive_message(lambda _m: buffer.unstash(inner, 3, lambda m: m))
+            for m in ("open", "boom", "a", "b", "z"):
+                buffer.stash(m)
+            supervised = Behaviors.supervise(first).on_failure(SupervisorStrategy.resume())
+            return buffer.unstash(supervised, 1, lambda m: m)
+
+        ref = kit.spawn(Behaviors.with_stash(10, setup))
+        await probe.expect_message("a")
+        await probe.expect_message("b")
+        ref.tell("end")
+        await probe.expect_message(1)  # "z", beyond both windows, is still stashed
+
+
 async def test_clear_empties_the_buffer():
     buffer: StashBuffer[int] = StashBuffer(5)
     for i in range(3):

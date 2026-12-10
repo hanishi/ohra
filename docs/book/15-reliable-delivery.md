@@ -208,7 +208,7 @@ The producer controller keeps every message it has sent until a `Request` or an 
 - **`ask_next_to`**: or send one `MessageWithConfirmation(message, reply_to)` here, to be told when it has been handled ([below](#ask-from-the-producer)).
 - **`producer_id`**, **`current_seq_nr`** and **`confirmed_seq_nr`**: the producer's id, the number the next message will get, and the highest confirmed so far.
 
-The producer sends one message for each `RequestNext`. A message sent when there is no demand fails the producer controller. A `Start` from a new producer replaces the old one, and the new one is sent a `RequestNext` if one was outstanding, so a restarted producer can carry on. The producer and its controller must be on the same node: a `Start` with a ref to another node fails the producer controller with `ValueError`.
+The producer sends one message for each `RequestNext`. A message sent when there is no demand fails the producer controller. A `Start` from a new producer replaces the old one, and the new one is sent a `RequestNext` if one was outstanding, so a restarted producer can carry on. The producer and its controller must be on the same node: a `Start` that replaces the producer with a ref to another node fails the producer controller with `ValueError`, and with a first `Start` from another node, the producer controller fails when it sends the `RequestNext`, which cannot cross nodes.
 
 ### Ask from the producer
 
@@ -268,14 +268,14 @@ Neither controller watches the other. To recover from a crash on one side, watch
 
 ### Lost messages
 
-Lost messages are found and resent by the consumer controller's requests, never pushed by the producer controller on its own:
+Lost messages are found and resent by the consumer controller's requests, never pushed by the producer controller on its own, except the first:
 
 - **A gap.** A message with a higher number than expected makes the consumer controller send `Resend(from_seq_nr)` and drop everything until the missing message arrives. The producer controller sends again every unconfirmed message from that number on.
 - **Silence.** While it waits for messages, the consumer controller sends its last `Request` again every `resend_interval_min` seconds, 2 by default, and the interval grows by half each time nothing arrives, up to `resend_interval_max`, 30. The producer controller answers a repeated `Request` by sending its unconfirmed messages again. So a lost last message, or a lost `Request`, is made up for.
 - **The first message.** Until the first message is confirmed, the producer controller sends it again every `durable_queue_resend_first_interval` seconds, 1 by default, since there is no `Request` yet to repeat.
 - **Duplicates.** A message whose number was already received is dropped by the consumer controller.
 
-With `only_flow_control=True` in the consumer controller's settings, lost messages are not resent. The producer controller keeps nothing once a message is sent, and a gap is delivered as it is. Flow control still works. This suits a producer and a consumer on the same node, where messages are lost only when an actor stops.
+With `only_flow_control=True` in the consumer controller's settings, lost messages are not resent. The producer controller learns it from the first `Request`, and from then on keeps nothing once a message is sent; the messages sent before that `Request` are kept until it comes. A gap is delivered as it is. Flow control still works. This suits a producer and a consumer on the same node, where messages are lost only when an actor stops.
 
 ### Across nodes
 

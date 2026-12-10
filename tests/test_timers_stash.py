@@ -73,10 +73,11 @@ def ticker(ticks: list[str], setup_timers: tuple[str, ...] = ()) -> Behavior[Tim
             match msg:
                 case Tick(name):
                     ticks.append(name)
-                case Start(name, delay, True):
-                    timers.start_timer_with_fixed_delay(name, Tick(name), delay)
-                case Start(name, delay, False):
-                    timers.start_single_timer(name, Tick(name), delay)
+                case Start(name, delay, repeat):
+                    if repeat:
+                        timers.start_timer_with_fixed_delay(name, Tick(name), delay)
+                    else:
+                        timers.start_single_timer(name, Tick(name), delay)
                 case Cancel(name):
                     timers.cancel(name)
                 case Busy():
@@ -619,6 +620,54 @@ async def test_a_stop_during_unstash_dead_letters_only_the_rest_of_the_window_wr
         await probe.expect_message(3)
         letter = await dead.receive_message()
         assert letter.message == "B"  # "a" was the one that stopped it; "c" is beyond n
+        await dead.expect_no_message(0.05)
+        await probe.expect_terminated(ref)
+
+
+async def test_a_long_chain_of_nested_unstash_replays_each_message_in_order():
+    """Each replayed message unstashes the next, as the consumer controller's discards do: the
+    chain runs iteratively, so its length is not bounded by the recursion limit."""
+    n = 2000
+    async with ActorTestKit() as kit:
+        probe: TestProbe[int] = kit.create_test_probe()
+
+        def setup(buffer: StashBuffer[int]) -> Behavior[int]:
+            @Behaviors.receive_message
+            def chain(msg: int) -> Behavior[int]:
+                probe.ref.tell(msg)
+                return buffer.unstash(Behaviors.same, 1, lambda m: m)
+
+            for i in range(n):
+                buffer.stash(i)
+            return buffer.unstash(chain, 1, lambda m: m)
+
+        kit.spawn(Behaviors.with_stash(n, setup))
+        assert await probe.receive_messages(n) == list(range(n))
+
+
+async def test_a_stop_in_a_nested_unstash_dead_letters_the_rest_of_each_window():
+    """Pekko's unstashRestToDeadLetters, once per window in progress: the rest of the inner
+    window through its wrap, then the rest of the outer one through its own; the messages
+    beyond both stay stashed."""
+    async with ActorTestKit() as kit:
+        dead = kit.create_dead_letter_probe()
+        probe: TestProbe[Any] = kit.create_test_probe()
+
+        def setup(buffer: StashBuffer[str]) -> Behavior[str]:
+            stop = Behaviors.receive_message(lambda _m: Behaviors.stopped())
+            # "A" opens an inner window of 2, whose first message, "b!", stops the actor
+            first = Behaviors.receive_message(
+                lambda _m: buffer.unstash(stop, 2, lambda m: m + "!")
+            )
+            for m in "abcdef":
+                buffer.stash(m)
+            probe.ref.tell(buffer.size)
+            return buffer.unstash(first, 3, str.upper)
+
+        ref = kit.spawn(Behaviors.with_stash(10, setup))
+        await probe.expect_message(6)
+        letters = [(await dead.receive_message()).message for _ in range(3)]
+        assert letters == ["c!", "D", "E"]  # "a" unstashed "b", which stopped it; "f" is beyond
         await dead.expect_no_message(0.05)
         await probe.expect_terminated(ref)
 

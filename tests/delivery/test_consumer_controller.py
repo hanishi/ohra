@@ -578,6 +578,40 @@ async def test_without_resending_accept_lost_message() -> None:
         await testkit.stop(consumer_controller)
 
 
+async def test_discard_a_full_stash_while_registering_to_a_new_producer_controller() -> None:
+    """Each stashed message from the old producer controller is discarded and unstashes the
+    next: with a large window the chain is as long as the stash, and the controller lives."""
+    async with kit() as (testkit, _time):
+        window = 400
+        consumer_controller = spawn_consumer_controller(
+            testkit,
+            ConsumerController.Settings(flow_control_window=window, resend_interval_min=1.0),
+        )
+        producer_controller1: TestProbe[Any] = testkit.create_test_probe()
+        producer_controller2: TestProbe[Any] = testkit.create_test_probe()
+
+        consumer: TestProbe[Delivery] = testkit.create_test_probe()
+        consumer_controller.tell(ConsumerController.Start(consumer.ref))
+
+        consumer_controller.tell(seq_msg(1, producer_controller1))
+        await expect_delivery(consumer)
+        consumer_controller.tell(
+            ConsumerController.RegisterToProducerController(producer_controller2.ref)
+        )
+        await producer_controller2.expect_message(
+            ProducerController.RegisterConsumer(consumer_controller)
+        )
+        for n in range(2, window + 1):
+            consumer_controller.tell(seq_msg(n, producer_controller1))
+        consumer_controller.tell(CONFIRMED)
+
+        consumer_controller.tell(seq_msg(1, producer_controller2))
+        await producer_controller2.expect_message(Request(0, window, True, False))
+        assert (await expect_delivery(consumer)).seq_nr == 1
+
+        await testkit.stop(consumer_controller)
+
+
 async def test_registers_with_the_receptionist_under_its_service_key() -> None:
     async with kit() as (testkit, _time):
         key: ServiceKey[ConsumerController.Command[support.Job]] = ServiceKey("consumers")

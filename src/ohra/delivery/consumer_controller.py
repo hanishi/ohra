@@ -163,6 +163,15 @@ def _identity(msg: _InternalCommand) -> _InternalCommand:
     return msg
 
 
+def _dead_letters_ref(ctx: ActorContext[Any]) -> ActorRef[Any]:
+    """Apache Pekko's ``system.deadLetters``, which ohra's ActorSystem has no ref for: what it is
+    told becomes a dead letter. Compared by identity, so an actor makes one and keeps it."""
+    ref: ActorRef[Any] = FunctionRef(
+        f"{ctx.self.path}/deadLetters", lambda msg: ctx.system.dead_letter(msg, ref)
+    )
+    return ref
+
+
 def _enforce_local_consumer(ref: ActorRef[Any]) -> None:
     if isinstance(ref, RemoteRef):
         raise ValueError(f"Consumer [{ref}] should be local.")
@@ -212,12 +221,8 @@ def _consumer_controller(
         def setup(ctx: ActorContext[_InternalCommand]) -> Behavior[_InternalCommand]:
             if service_key is not None:
                 Receptionist(ctx.system).ref.tell(Register(service_key, ctx.self))
-            # Pekko's system.deadLetters, which ohra's ActorSystem has no ref for: the producer
-            # controller until the first SequencedMessage; what it is told is a dead letter
-            dead_letters: ActorRef[Any] = FunctionRef(
-                f"{ctx.self.path}/deadLetters",
-                lambda msg: ctx.system.dead_letter(msg, dead_letters),
-            )
+            # the producer controller until the first SequencedMessage
+            dead_letters = _dead_letters_ref(ctx)
 
             def with_timers(
                 timers: TimerScheduler[_InternalCommand],
@@ -342,7 +347,7 @@ def _consumer_controller_impl(
         ) -> Behavior[_InternalCommand]:
             if signal is PostStop:
                 return post_stop(s)
-            return Behaviors.same
+            return Behaviors.unhandled  # Pekko's partial receiveSignal
 
         return Behaviors.receive(on_message).receive_signal(on_signal)
 
@@ -638,20 +643,22 @@ def _consumer_controller_impl(
                         1,
                         _identity,
                     )
-                case ConsumerController.SequencedMessage() as msg:
+                case ConsumerController.SequencedMessage() as received:
                     expected_seq_nr = seq_msg.seq_nr + stash_buffer.size + 1
                     if (
-                        msg.seq_nr < expected_seq_nr
-                        and msg.producer_controller == seq_msg.producer_controller
+                        received.seq_nr < expected_seq_nr
+                        and received.producer_controller == seq_msg.producer_controller
                     ):
-                        log.debug("Received duplicate SequencedMessage seqNr [%s].", msg.seq_nr)
+                        log.debug(
+                            "Received duplicate SequencedMessage seqNr [%s].", received.seq_nr
+                        )
                     elif stash_buffer.is_full:
                         # possible that the stash is full if ProducerController resends
                         # unconfirmed (duplicates) dropping them since they can be resent
                         log.debug(
                             "Received SequencedMessage seqNr [%s], discarding message because "
                             "stash is full.",
-                            msg.seq_nr,
+                            received.seq_nr,
                         )
                     else:
                         if trace_enabled:
@@ -659,11 +666,11 @@ def _consumer_controller_impl(
                                 _TRACE,
                                 "Received SequencedMessage seqNr [%s], stashing while waiting "
                                 "for consumer to confirm [%s], stashed size [%s].",
-                                msg.seq_nr,
+                                received.seq_nr,
                                 seq_msg.seq_nr,
                                 stash_buffer.size + 1,
                             )
-                        stash_buffer.stash(msg)
+                        stash_buffer.stash(received)
                     return Behaviors.same
                 case _Retry():
                     # no retries when waitingForConfirmation, will be performed from (idle) active
@@ -695,7 +702,7 @@ def _consumer_controller_impl(
     ) -> Behavior[_InternalCommand]:
         retry_timer.schedule_next()
         if retry_timer.interval != retry_timer.min_backoff:
-            log.debug("Schedule next retry in [%s ms]", round(retry_timer.interval * 1000))
+            log.debug("Schedule next retry in [%s ms]", int(retry_timer.interval * 1000))
         if s.registering is None:
             return next_behavior()
         s.registering.tell(register_consumer(ctx.self))

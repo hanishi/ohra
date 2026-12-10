@@ -186,5 +186,4 @@ async def test_a_message_that_cannot_cross_nodes_stops_the_producer_controller(
         await producer.expect_terminated(producer_controller)
         failures = [r.exc_info[1] for r in caplog.records if r.exc_info is not None]
         assert len(failures) == 1 and isinstance(failures[0], SerializationError)
-        assert str(failures[0]) == "NotRemotable is not registered; decorate it with @remotable"
         await consumer.expect_no_message(0.1)

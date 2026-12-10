@@ -13,10 +13,13 @@ with ``to_producer`` as its producer controller; ``to_producer`` drops a ``Reque
 from __future__ import annotations
 
 import dataclasses
+import logging
 import random
 import time
 from collections.abc import Callable
 from typing import Any, cast
+
+import pytest
 
 from ohra import (
     ActorContext,
@@ -67,6 +70,7 @@ def random_flaky_network(
 
 
 async def run(
+    caplog: pytest.LogCaptureFixture,
     rnd_seed: int,
     rnd: random.Random,
     number_of_messages: int,
@@ -75,7 +79,9 @@ async def run(
     durable_fail_probability: float | None,
     resend_lost: bool,
 ) -> None:
-    """Pekko's ``test``."""
+    """Pekko's ``test``. The seed and the dropped messages are logged at INFO, captured so a
+    failing run shows them."""
+    caplog.set_level(logging.INFO)
     async with ActorTestKit() as testkit:
         consumer_controller_settings = dataclasses.replace(
             SETTINGS, only_flow_control=not resend_lost
@@ -126,7 +132,7 @@ async def run(
 
         # the flaky network: what the producer controller sends to the consumer controller goes
         # through to_consumer, what the consumer controller sends back through to_producer
-        def via_to_producer(msg: Any) -> Any:
+        def reply_via_to_producer(msg: Any) -> Any:
             match msg:
                 case ConsumerController.SequencedMessage():
                     seq_msg = cast(ConsumerController.SequencedMessage[support.Job], msg)
@@ -134,7 +140,7 @@ async def run(
                 case _:
                     return msg
 
-        def via_to_consumer(msg: Any) -> Any:
+        def register_to_consumer(msg: Any) -> Any:
             match msg:
                 case ProducerController.RegisterConsumer():
                     register: ProducerController.RegisterConsumer[support.Job] = (
@@ -150,7 +156,7 @@ async def run(
                 consumer_drop_probability,
                 (ConsumerController.SequencedMessage,),
                 consumer_controller,
-                via_to_producer,
+                reply_via_to_producer,
             )
         )
         to_producer = testkit.spawn(
@@ -159,7 +165,7 @@ async def run(
                 producer_drop_probability,
                 (Request, Resend, ProducerController.RegisterConsumer),
                 producer_controller,
-                via_to_consumer,
+                register_to_consumer,
             )
         )
 
@@ -172,12 +178,13 @@ async def run(
         await testkit.stop(consumer_controller)
 
 
-async def test_flaky_network() -> None:
+async def test_flaky_network(caplog: pytest.LogCaptureFixture) -> None:
     rnd_seed = time.time_ns() // 1_000_000
     rnd = random.Random(rnd_seed)
     consumer_drop_probability = 0.1 + rnd.random() * 0.2
     producer_drop_probability = 0.1 + rnd.random() * 0.2
     await run(
+        caplog,
         rnd_seed,
         rnd,
         number_of_messages=63,
@@ -188,11 +195,12 @@ async def test_flaky_network() -> None:
     )
 
 
-async def test_flaky_durable_producer_queue() -> None:
+async def test_flaky_durable_producer_queue(caplog: pytest.LogCaptureFixture) -> None:
     rnd_seed = time.time_ns() // 1_000_000
     rnd = random.Random(rnd_seed)
     durable_fail_probability = 0.1 + rnd.random() * 0.1
     await run(
+        caplog,
         rnd_seed,
         rnd,
         number_of_messages=31,
@@ -203,13 +211,16 @@ async def test_flaky_durable_producer_queue() -> None:
     )
 
 
-async def test_flaky_network_and_flaky_durable_producer_queue() -> None:
+async def test_flaky_network_and_flaky_durable_producer_queue(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     rnd_seed = time.time_ns() // 1_000_000
     rnd = random.Random(rnd_seed)
     consumer_drop_probability = 0.1 + rnd.random() * 0.1
     producer_drop_probability = 0.1 + rnd.random() * 0.1
     durable_fail_probability = 0.1 + rnd.random() * 0.1
     await run(
+        caplog,
         rnd_seed,
         rnd,
         number_of_messages=17,
@@ -220,12 +231,13 @@ async def test_flaky_network_and_flaky_durable_producer_queue() -> None:
     )
 
 
-async def test_flaky_network_without_resending() -> None:
+async def test_flaky_network_without_resending(caplog: pytest.LogCaptureFixture) -> None:
     rnd_seed = time.time_ns() // 1_000_000
     rnd = random.Random(rnd_seed)
     consumer_drop_probability = 0.1 + rnd.random() * 0.4
     producer_drop_probability = 0.1 + rnd.random() * 0.3
     await run(
+        caplog,
         rnd_seed,
         rnd,
         number_of_messages=63,

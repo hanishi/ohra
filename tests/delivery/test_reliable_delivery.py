@@ -5,9 +5,6 @@ consumer's ``Collected``."""
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
-
 import pytest
 
 from ohra import ActorRef, Behavior, ConsumerController, ProducerController
@@ -27,12 +24,6 @@ type ConsumerCommand = ConsumerController.Command[support.Job]
 type ProducerCommand = ProducerController.Command[support.Job]
 
 
-@asynccontextmanager
-async def kit() -> AsyncGenerator[ActorTestKit]:
-    async with ActorTestKit() as testkit:
-        yield testkit
-
-
 def spawn_consumer_controller(testkit: ActorTestKit) -> ActorRef[ConsumerCommand]:
     behavior: Behavior[ConsumerCommand] = ConsumerController.apply(settings=SETTINGS)
     return testkit.spawn(behavior)
@@ -45,7 +36,7 @@ def spawn_producer_controller(testkit: ActorTestKit) -> ActorRef[ProducerCommand
 
 async def with_delays(producer_delay: float, consumer_delay: float) -> None:
     """Pekko's ``testWithDelays``."""
-    async with kit() as testkit:
+    async with ActorTestKit() as testkit:
         consumer_end_probe: TestProbe[Collected] = testkit.create_test_probe()
         consumer_controller = spawn_consumer_controller(testkit)
         testkit.spawn(
@@ -74,13 +65,14 @@ async def test_illustrate_point_to_point_usage() -> None:
 
 @pytest.mark.xfail(
     strict=True,
+    raises=AssertionError,  # the reply probe's receive_messages timeout
     reason="ohra handles a watched actor's Terminated (and a watch_with message) as a system "
     "message, before the user messages already queued; Apache Pekko's watchedActorTerminated "
     "enqueues it behind them. The TestConsumer confirms 42 and stops, so the consumer "
     "controller stops before it reads Confirmed for 42, and the ask for 42 is never replied.",
 )
 async def test_illustrate_point_to_point_usage_with_ask() -> None:
-    async with kit() as testkit:
+    async with ActorTestKit() as testkit:
         consumer_end_probe: TestProbe[Collected] = testkit.create_test_probe()
         consumer_controller = spawn_consumer_controller(testkit)
         testkit.spawn(
@@ -121,7 +113,7 @@ async def test_fast_producer_and_fast_consumer() -> None:
 
 
 async def test_allow_replacement_of_destination() -> None:
-    async with kit() as testkit:
+    async with ActorTestKit() as testkit:
         consumer_end_probe: TestProbe[Collected] = testkit.create_test_probe()
         consumer_controller = spawn_consumer_controller(testkit)
         testkit.spawn(
@@ -159,7 +151,7 @@ async def test_allow_replacement_of_destination() -> None:
 
 
 async def test_allow_replacement_of_producer() -> None:
-    async with kit() as testkit:
+    async with ActorTestKit() as testkit:
         consumer_probe: TestProbe[ConsumerController.Delivery[support.Job]] = (
             testkit.create_test_probe()
         )

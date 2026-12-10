@@ -118,7 +118,7 @@ An actor is an `ActorCell` running one asyncio task. The task loops forever: tak
 
 ```mermaid
 flowchart LR
-  sysin(["stop, watch, death notices"]) --> sysq
+  sysin(["stop, watch, death notifications"]) --> sysq
   userin(["tell, ask, timers, pipe_to_self"]) --> userq
   subgraph cell["ActorCell: one asyncio task"]
     sysq["<b>System queue</b><br/>always first"] --> next
@@ -129,7 +129,7 @@ flowchart LR
   end
 ```
 
-- **Two queues.** The system queue holds stop, watch and death notifications, and always goes first; a death notification then queues its `Terminated` (or `watch_with` message) behind the messages already in the user queue. The user queue holds ordinary messages and may be bounded, dropping new or old messages or raising when full.
+- **Two queues.** The system queue holds stop, watch and death notifications, and always goes first; a death notification then queues its `Terminated`, `ChildFailed` or `watch_with` message behind the messages already in the user queue. The user queue holds ordinary messages and may be bounded, dropping new or old messages or raising when full.
 - **Serialized across awaits.** The loop awaits the handler before it takes the next message. A handler can await I/O and no other message runs in between. That is why actors are useful on a single event loop. It also means the system queue waits too: a stop sent during the await is handled after it.
 - **Behaviors are values.** A handler returns the next behavior: itself with new state, `Behaviors.same`, or `Behaviors.stopped()`. State lives in a closure or a factory parameter, so `counter(n + 1)` is the whole state change. (`counter` is the running example of the [repo README](../../README.md): a factory that takes the total so far and returns a behavior.) `setup`, `with_timers` and `with_stash` run once when the behavior is started.
 - **The ref is the only handle.** `ctx.self` is a `LocalRef` whose `tell` appends to the cell's queue. A message adapter or `pipe_to_self` also lands in the user queue, so their results are serialized with everything else.
@@ -278,7 +278,7 @@ An error made from an exception keeps the exception on its own node, but only it
 
 ### Children, stopping, and DeathWatch
 
-`ctx.spawn(behavior, name)` and `ctx.spawn_anonymous(behavior)` create children. A name may not be empty, start with `$`, or contain `/` or `#`, as in Pekko. `ctx.stop(child)` stops one, and does nothing if that child has already stopped. Stopping a parent stops its subtree first, then delivers `PostStop`. `ctx.watch(ref)` delivers a `Terminated` signal when that actor stops, or `ChildFailed` if it was a child that failed. Leaving `Terminated` unhandled fails the watcher with `DeathPactError`, as in Pekko. `ctx.watch_with(ref, msg)` delivers `msg` as an ordinary message instead. Watching a ref that is already watched does nothing when the message is the same, and raises `RuntimeError` when it differs, `watch` after `watch_with` included, as Pekko raises `IllegalStateException`: `ctx.unwatch(ref)` first to change it. Any ref of an actor can be watched: the actor itself, one of its message adapters, which stops with it, or an ask's `reply_to`, which counts as stopped once the ask has its answer or times out. The notice is handled after the messages already in the watcher's mailbox, as in Pekko, so a message the watched actor sent just before it stopped is handled first; `ctx.unwatch(ref)` before the notice is handled means it never arrives. `Terminated` carries the ref you watched. Every actor also has a `ref.uid`, a number that tells it from a later actor at the same path: two refs are equal when path and uid both are, and a ref to an actor that has stopped never reaches its successor.
+`ctx.spawn(behavior, name)` and `ctx.spawn_anonymous(behavior)` create children. A name may not be empty, start with `$`, or contain `/` or `#`, as in Pekko. `ctx.stop(child)` stops one, and does nothing if that child has already stopped. Stopping a parent stops its subtree first, then delivers `PostStop`. `ctx.watch(ref)` delivers a `Terminated` signal when that actor stops, or `ChildFailed` if it was a child that failed. Leaving `Terminated` unhandled fails the watcher with `DeathPactError`, as in Pekko. `ctx.watch_with(ref, msg)` delivers `msg` as an ordinary message instead. Watching a ref that is already watched does nothing when the message is the same, and raises `RuntimeError` when it differs, `watch` after `watch_with` included, as Pekko raises `IllegalStateException`: `ctx.unwatch(ref)` first to change it. Any ref of an actor can be watched: the actor itself, one of its message adapters, which stops with it, or an ask's `reply_to`, which counts as stopped once the ask has its answer or times out. The death notification is a system message, but the `Terminated`, `ChildFailed` or `watch_with` message it brings is handled after the messages already in the watcher's mailbox, as in Pekko, so a message the watched actor sent just before it stopped is handled first; `ctx.unwatch(ref)` before that is handled means it never arrives. `Terminated` carries the ref you watched. Every actor also has a `ref.uid`, a number that tells it from a later actor at the same path: two refs are equal when path and uid both are, and a ref to an actor that has stopped never reaches its successor.
 
 ```python
 from ohra import Signal, Terminated
@@ -444,7 +444,7 @@ The cluster, singleton and sharding actors are actors under `/system`, so `ohra.
 
 ### Runtime model
 
-- One asyncio task per actor. System messages (stop, watch, death notifications, backoff timers) are processed before user messages.
+- One asyncio task per actor. System messages (stop, watch, death notifications, backoff timers) are processed before user messages; the `Terminated` a death notification brings is queued behind the user messages.
 - A behavior is a value, and one value can start many actors (`Routers.pool`, or spawning it twice). Anything captured in its closure is then shared by all of them. Create per-actor state inside `Behaviors.setup`, `with_timers` or `with_stash`, which run once per actor.
 - A handler that awaits keeps the actor busy. Messages are serialized across awaits, which is the main reason to use actors on a single event loop. `test_async_handler_keeps_messages_serialized` pins this down.
 - Stopping an actor stops its children first (depth-first), then delivers `PostStop` to the last running behavior, then runs the `Behaviors.stopped(callback)` callback, then notifies watchers and the parent. Pending user messages become dead letters ([Dead letters and logging](#dead-letters-and-logging)).

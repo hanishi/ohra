@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,7 +19,7 @@ from ohra import (
     SupervisorStrategy,
     TimerScheduler,
 )
-from ohra.testkit import ActorTestKit, ManualTime
+from ohra.testkit import ActorTestKit, ManualTime, TestProbe
 
 from .util import eventually
 
@@ -465,98 +464,163 @@ async def test_unstash_a_few_at_a_time():
 
 async def test_unstash_one_with_behaviors_same_when_switching():
     """StashSpec "work with Behaviors.same when switching Behavior while unstashing one"."""
-    seen: list[str] = []
 
-    def with_stash(buffer: StashBuffer[str]) -> Behavior[str]:
+    def first(probe: ActorRef[str]) -> Behavior[str]:
+        def with_stash(buffer: StashBuffer[str]) -> Behavior[str]:
+            @Behaviors.receive_message
+            def expecting_a(msg: str) -> Behavior[str]:
+                if msg != "a":
+                    probe.tell(f"unexpected [{msg}] when expecting [a]")
+                    return Behaviors.stopped()
+                probe.tell(msg)
+                return buffer.unstash(expecting_b, 1, lambda m: m)
+
+            @Behaviors.receive_message
+            def expecting_b(msg: str) -> Behavior[str]:
+                if msg not in ("b1", "b2"):
+                    probe.tell(f"unexpected [{msg}] when expecting [b]")
+                    return Behaviors.stopped()
+                probe.tell(msg)
+                return buffer.unstash(Behaviors.same, 1, lambda m: m)
+
+            buffer.stash("a")
+            buffer.stash("b1")
+            buffer.stash("b2")
+            return buffer.unstash(expecting_a, 1, lambda m: m)
+
         @Behaviors.receive_message
-        def expecting_a(msg: str) -> Behavior[str]:
-            if msg != "a":
-                seen.append(f"unexpected [{msg}] when expecting [a]")
-                return Behaviors.stopped
-            seen.append(msg)
-            return buffer.unstash(expecting_b, 1, lambda m: m)
+        def on_message(msg: str) -> Behavior[str]:
+            if msg != "unstash":
+                probe.tell(f"unexpected [{msg}] in first Behavior")
+                return Behaviors.stopped()
+            return Behaviors.with_stash(10, with_stash)
 
-        @Behaviors.receive_message
-        def expecting_b(msg: str) -> Behavior[str]:
-            if msg not in ("b1", "b2"):
-                seen.append(f"unexpected [{msg}] when expecting [b]")
-                return Behaviors.stopped
-            seen.append(msg)
-            return buffer.unstash(Behaviors.same, 1, lambda m: m)
-
-        buffer.stash("a")
-        buffer.stash("b1")
-        buffer.stash("b2")
-        return buffer.unstash(expecting_a, 1, lambda m: m)
-
-    def first(msg: str) -> Behavior[str]:
-        if msg != "unstash":
-            seen.append(f"unexpected [{msg}] in first Behavior")
-            return Behaviors.stopped
-        return Behaviors.with_stash(10, with_stash)
+        return on_message
 
     async with ActorTestKit() as kit:
-        ref = kit.spawn(Behaviors.receive_message(first))
-        ref.tell("unstash")
-        await eventually(lambda: seen == ["a", "b1", "b2"])
+        probe: TestProbe[str] = kit.create_test_probe()
+        kit.spawn(first(probe.ref)).tell("unstash")
+        await probe.expect_message("a")
+        await probe.expect_message("b1")
+        await probe.expect_message("b2")
+        await probe.expect_no_message(0.05)
 
 
-async def run_stash_scenario(
-    capacity: int, setup: Callable[[StashBuffer[Any]], Behavior[Any]], expect: Callable[[], bool]
-) -> None:
-    async with ActorTestKit() as kit:
-        kit.spawn(Behaviors.with_stash(capacity, setup))
-        await eventually(expect)
+def sink(probe: ActorRef[Any], buffer: StashBuffer[Any]) -> Behavior[Any]:
+    """Tells each message to ``probe``, except "size", which tells the stash's size."""
+
+    def on_message(msg: Any) -> Behavior[Any]:
+        probe.tell(buffer.size if msg == "size" else msg)
+        return Behaviors.same
+
+    return Behaviors.receive_message(on_message)
 
 
 async def test_unstash_wraps_each_message():
-    seen: list[int] = []
+    async with ActorTestKit() as kit:
+        probe: TestProbe[Any] = kit.create_test_probe()
 
-    def setup(buffer: StashBuffer[int]) -> Behavior[int]:
-        buffer.stash(1)
-        buffer.stash(2)
-        return buffer.unstash(
-            Behaviors.receive_message(lambda m: (seen.append(m), Behaviors.same)[1]),
-            2,
-            lambda m: m * 10,
-        )
+        def setup(buffer: StashBuffer[int]) -> Behavior[int]:
+            buffer.stash(1)
+            buffer.stash(2)
+            return buffer.unstash(sink(probe.ref, buffer), 2, lambda m: m * 10)
 
-    await run_stash_scenario(5, setup, lambda: seen == [10, 20])
+        kit.spawn(Behaviors.with_stash(5, setup))
+        await probe.expect_message(10)
+        await probe.expect_message(20)
+
+
+async def test_unstash_replays_only_the_first_n_and_leaves_the_rest():
+    async with ActorTestKit() as kit:
+        probe: TestProbe[Any] = kit.create_test_probe()
+
+        def setup(buffer: StashBuffer[str]) -> Behavior[str]:
+            for m in "abc":
+                buffer.stash(m)
+            return buffer.unstash(sink(probe.ref, buffer), 2, lambda m: m)
+
+        kit.spawn(Behaviors.with_stash(5, setup)).tell("size")
+        await probe.expect_message("a")
+        await probe.expect_message("b")
+        await probe.expect_message(1)  # "c" is still stashed
+        await probe.expect_no_message(0.05)
+
+
+async def test_unstash_zero_processes_nothing_and_leaves_the_buffer():
+    async with ActorTestKit() as kit:
+        probe: TestProbe[Any] = kit.create_test_probe()
+
+        def setup(buffer: StashBuffer[str]) -> Behavior[str]:
+            buffer.stash("a")
+            buffer.stash("b")
+            return buffer.unstash(sink(probe.ref, buffer), 0, lambda m: m)
+
+        kit.spawn(Behaviors.with_stash(5, setup)).tell("size")
+        await probe.expect_message(2)
+        await probe.expect_no_message(0.05)
 
 
 async def test_unstash_more_than_stashed_processes_all():
-    seen: list[str] = []
+    async with ActorTestKit() as kit:
+        probe: TestProbe[Any] = kit.create_test_probe()
 
-    def setup(buffer: StashBuffer[str]) -> Behavior[str]:
-        buffer.stash("a")
-        buffer.stash("b")
-        return buffer.unstash(
-            Behaviors.receive_message(lambda m: (seen.append(m), Behaviors.same)[1]),
-            5,
-            lambda m: m,
-        )
+        def setup(buffer: StashBuffer[str]) -> Behavior[str]:
+            buffer.stash("a")
+            buffer.stash("b")
+            return buffer.unstash(sink(probe.ref, buffer), 5, lambda m: m)
 
-    await run_stash_scenario(5, setup, lambda: seen == ["a", "b"])
+        kit.spawn(Behaviors.with_stash(5, setup)).tell("size")
+        await probe.expect_message("a")
+        await probe.expect_message("b")
+        await probe.expect_message(0)
 
 
 async def test_messages_stashed_while_unstashing_wait_for_the_next_unstash():
-    seen: list[str] = []
-    buffers: list[StashBuffer[str]] = []
+    async with ActorTestKit() as kit:
+        probe: TestProbe[Any] = kit.create_test_probe()
 
-    def setup(buffer: StashBuffer[str]) -> Behavior[str]:
-        buffers.append(buffer)
+        def setup(buffer: StashBuffer[str]) -> Behavior[str]:
+            @Behaviors.receive_message
+            def again(msg: str) -> Behavior[str]:
+                if msg == "size":
+                    probe.ref.tell(buffer.size)
+                else:
+                    probe.ref.tell(msg)
+                    buffer.stash(msg)
+                return Behaviors.same
 
-        @Behaviors.receive_message
-        def again(msg: str) -> Behavior[str]:
-            seen.append(msg)
-            buffer.stash(msg)
-            return Behaviors.same
+            buffer.stash("a")
+            buffer.stash("b")
+            return buffer.unstash(again, 2, lambda m: m)
 
-        buffer.stash("a")
-        buffer.stash("b")
-        return buffer.unstash(again, 2, lambda m: m)
+        kit.spawn(Behaviors.with_stash(5, setup)).tell("size")
+        await probe.expect_message("a")
+        await probe.expect_message("b")
+        await probe.expect_message(2)  # each stashed again, none replayed twice
+        await probe.expect_no_message(0.05)
 
-    await run_stash_scenario(5, setup, lambda: seen == ["a", "b"] and buffers[0].size == 2)
+
+async def test_a_stop_during_unstash_dead_letters_only_the_rest_of_the_window_wrapped():
+    """Pekko's unstashRestToDeadLetters: what is left of the first n, passed through wrap;
+    the messages beyond n stay stashed."""
+    async with ActorTestKit() as kit:
+        dead = kit.create_dead_letter_probe()
+        probe: TestProbe[Any] = kit.create_test_probe()
+
+        def setup(buffer: StashBuffer[str]) -> Behavior[str]:
+            for m in "abc":
+                buffer.stash(m)
+            probe.ref.tell(buffer.size)
+            return buffer.unstash(
+                Behaviors.receive_message(lambda _m: Behaviors.stopped()), 2, str.upper
+            )
+
+        ref = kit.spawn(Behaviors.with_stash(5, setup))
+        await probe.expect_message(3)
+        letter = await dead.receive_message()
+        assert letter.message == "B"  # "a" was the one that stopped it; "c" is beyond n
+        await dead.expect_no_message(0.05)
+        await probe.expect_terminated(ref)
 
 
 async def test_clear_empties_the_buffer():

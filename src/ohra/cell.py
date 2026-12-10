@@ -801,9 +801,12 @@ class ActorCell[T]:
 
         Each is taken from the live buffer, as in Pekko's StashBufferImpl.unstash: a replayed
         message that unstashes again drains what is left, and this replay then stops."""
-        for _ in range(len(msgs) if count is None else min(count, len(msgs))):
+        window = len(msgs) if count is None else min(count, len(msgs))
+        taken = 0
+        while taken < window:
             if isinstance(b, Stopped) or not msgs:
                 break
+            taken += 1
             msg = msgs.popleft()
             if msg is _POISON:
                 b = await self._poison(b)
@@ -812,15 +815,23 @@ class ActorCell[T]:
             else:
                 b = await self._deliver(b, msg if wrap is None else wrap(msg))
         if isinstance(b, Stopped):
-            self._dead_letters(msgs)
+            if count is None:
+                self._dead_letters(msgs)
+            else:  # as Pekko's unstashRestToDeadLetters: the rest of the window, wrapped
+                self._dead_letters(msgs, min(window - taken, len(msgs)), wrap)
         return b
 
-    def _dead_letters(self, msgs: deque[Any]) -> None:
-        """Empty ``msgs`` into dead letters. A queued stop or signal is not a message: it goes
-        quietly."""
-        while msgs:
+    def _dead_letters(
+        self,
+        msgs: deque[Any],
+        limit: int | None = None,
+        wrap: Callable[[Any], Any] | None = None,
+    ) -> None:
+        """Empty ``msgs`` (or its first ``limit``) into dead letters, each passed through
+        ``wrap``. A queued stop or signal is not a message: it goes quietly."""
+        for _ in range(len(msgs) if limit is None else limit):
             if (msg := msgs.popleft()) is not _POISON and not isinstance(msg, Signal):
-                self.system.dead_letter(_sent(msg), self.ref)
+                self.system.dead_letter(_sent(msg if wrap is None else wrap(msg)), self.ref)
 
     async def _deliver(self, b: Behavior[T], msg: Any) -> Behavior[T]:
         if isinstance(b, _Supervisor):

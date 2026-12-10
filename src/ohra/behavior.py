@@ -74,7 +74,8 @@ class WithTimers[T](Behavior[T]):
 
 @dataclass(frozen=True, eq=False, slots=True)
 class Unstash[T](Behavior[T]):
-    """Returned by StashBuffer.unstash_all: the runtime replays ``messages`` into ``behavior``.
+    """Returned by StashBuffer.unstash_all and unstash: the runtime replays ``messages`` into
+    ``behavior``.
     Persistence also uses it to hand over what it held during a store call: ``signals`` are
     delivered first, and ``stop_after`` stops the actor once the replay is done, as an
     ``after_pending`` stop would have."""
@@ -172,8 +173,10 @@ class StashBuffer[T]:
         self, behavior: Behavior[T], number_of_messages: int, wrap: Callable[[T], T]
     ) -> Behavior[T]:
         """Like ``unstash_all``, but process at most ``number_of_messages`` from the head,
-        each passed through ``wrap`` first. The rest stay stashed."""
-        return Unstash(self._messages, behavior, count=number_of_messages, wrap=wrap)
+        each passed through ``wrap`` first. The rest stay stashed. Behaves like
+        ``Behaviors.same`` once the buffer is empty, as ``unstash_all`` does."""
+        count = min(number_of_messages, len(self._messages))  # fixed now, as in Pekko
+        return Unstash(self._messages, behavior, count=count, wrap=wrap)
 
     def clear(self) -> None:
         """Drop every stashed message."""

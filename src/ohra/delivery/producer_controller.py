@@ -468,7 +468,7 @@ def _producer_controller_impl(
                 log.log(
                     _TRACE,
                     "Sending [%s] with seqNr [%s].",
-                    type(seq_msg.message).__qualname__,
+                    f"{type(seq_msg.message).__module__}.{type(seq_msg.message).__qualname__}",
                     s.current_seq_nr,
                 )
             # no resending, no need to keep unconfirmed

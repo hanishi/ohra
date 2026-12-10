@@ -581,6 +581,7 @@ class ActorCell[T]:
                 _cell_of(ref).send_sys(_Unwatch(self, ref))
         self.watching.clear()
         self._terminated_queued.clear()
+        self._queued_terminations = 0  # _finish has emptied _user already
 
     def _maintain_address_terminated_subscription(self) -> None:
         """Pekko's ``maintainAddressTerminatedSubscription``: subscribed to the system's
@@ -757,6 +758,8 @@ class ActorCell[T]:
 
                     if isinstance(ref, RemoteRef):  # Pekko's watchedActorTerminated
                         self._maintain_address_terminated_subscription()
+                    # Pekko's isTerminating, mirrored: this loop ends before _finish sets
+                    # stopping, so it never is here
                     if not self.stopping:  # queued behind the messages already in the mailbox
                         sig = (
                             ChildFailed(ref, failure)

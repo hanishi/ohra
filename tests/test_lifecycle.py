@@ -17,11 +17,13 @@ from ohra import (
     ChildFailed,
     DeadLetter,
     EventStream,
+    MailboxOverflowError,
     MailboxSelector,
     PostStop,
     Signal,
     SpawnProtocol,
     StashBuffer,
+    SupervisorStrategy,
     Terminated,
 )
 from ohra.testkit import ActorTestKit, TestProbe
@@ -457,22 +459,66 @@ async def test_terminated_is_discarded_when_unwatched_between_the_notice_and_its
         await pongs.expect_message("pong")
 
 
+async def spawn_bounded(
+    testkit: ActorTestKit, x: ActorRef[Any], probe: TestProbe[object], mailbox: MailboxSelector
+) -> ActorRef[WatcherCmd]:
+    """A ``holding_watcher`` of ``x`` with ``mailbox``, spawned as a child, as the test kit
+    spawns with the default mailbox."""
+
+    @Behaviors.setup
+    def parent(ctx: ActorContext[str]) -> Behavior[str]:
+        probe.ref.tell(ctx.spawn(holding_watcher(x, probe.ref), "watcher", mailbox))
+        return Behaviors.ignore
+
+    testkit.spawn(parent)
+    return cast(ActorRef[WatcherCmd], await probe.receive_message())
+
+
 async def test_terminated_is_delivered_through_a_full_bounded_mailbox():
     async with ActorTestKit() as testkit:
         probe: TestProbe[object] = testkit.create_test_probe()
         x = testkit.spawn(Behaviors.ignore)
-
-        @Behaviors.setup
-        def parent(ctx: ActorContext[str]) -> Behavior[str]:
-            bounded = MailboxSelector.bounded(1)
-            probe.ref.tell(ctx.spawn(holding_watcher(x, probe.ref), "watcher", bounded))
-            return Behaviors.ignore
-
-        testkit.spawn(parent)
-        watcher = cast(ActorRef[WatcherCmd], await probe.receive_message())
+        watcher = await spawn_bounded(testkit, x, probe, MailboxSelector.bounded(1))
         released = await hold(watcher, probe)
         watcher.tell("m1")  # the mailbox is full now
         await testkit.stop(x)  # its watchers have been sent the death notice
+        released.set()
+        assert await probe.receive_messages(2) == ["m1", "terminated"]
+
+
+async def test_a_queued_terminated_is_never_evicted_by_drop_old():
+    async with ActorTestKit() as testkit:
+        dead: TestProbe[DeadLetter] = testkit.create_test_probe()
+        testkit.system.event_stream.tell(EventStream.Subscribe(DeadLetter, dead.ref))
+        probe: TestProbe[object] = testkit.create_test_probe()
+        x = testkit.spawn(Behaviors.ignore)
+        mailbox = MailboxSelector.bounded(1, overflow="drop_old")
+        watcher = await spawn_bounded(testkit, x, probe, mailbox)
+        first = await hold(watcher, probe)
+        await testkit.stop(x)
+        second = asyncio.Event()
+        watcher.tell(Hold(second))
+        first.set()  # the death is queued behind the second Hold
+        await probe.expect_message("held")
+        watcher.tell("a")
+        watcher.tell("b")  # the mailbox is full: the oldest message goes, not the queued death
+        second.set()
+        assert await probe.receive_messages(2) == ["terminated", "b"]
+        assert (await dead.receive_message()).message == "a"
+        await dead.expect_no_message(0.1)
+
+
+async def test_a_queued_terminated_never_fails_a_full_mailbox():
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[object] = testkit.create_test_probe()
+        x = testkit.spawn(Behaviors.ignore)
+        mailbox = MailboxSelector.bounded(1, overflow="fail")
+        watcher = await spawn_bounded(testkit, x, probe, mailbox)
+        released = await hold(watcher, probe)
+        watcher.tell("m1")  # the mailbox is full now
+        with pytest.raises(MailboxOverflowError):
+            watcher.tell("m2")
+        await testkit.stop(x)
         released.set()
         assert await probe.receive_messages(2) == ["m1", "terminated"]
 
@@ -482,7 +528,7 @@ class StartStashing:
     pass
 
 
-type Cmd = StartStashing | Gone
+type VerifierCmd = StartStashing | Gone
 
 
 async def test_a_stashed_watch_with_message_is_unstashed():
@@ -493,24 +539,24 @@ async def test_a_stashed_watch_with_message_is_unstashed():
         x = testkit.spawn(Behaviors.ignore)
 
         @Behaviors.setup
-        def verifier(ctx: ActorContext[Cmd]) -> Behavior[Cmd]:
+        def verifier(ctx: ActorContext[VerifierCmd]) -> Behavior[VerifierCmd]:
             ctx.watch_with(x, Gone(x))
 
-            def stashing(stash: StashBuffer[Cmd]) -> Behavior[Cmd]:
+            def stashing(stash: StashBuffer[VerifierCmd]) -> Behavior[VerifierCmd]:
                 @Behaviors.receive_message
-                def on_message(msg: Cmd) -> Behavior[Cmd]:
+                def on_message(msg: VerifierCmd) -> Behavior[VerifierCmd]:
                     stash.stash(msg)
                     return stash.unstash_all(reporting)  # after one message, as Pekko's
 
                 return on_message
 
             @Behaviors.receive_message
-            def reporting(msg: Cmd) -> Behavior[Cmd]:
+            def reporting(msg: VerifierCmd) -> Behavior[VerifierCmd]:
                 probe.ref.tell(msg)
                 return Behaviors.same
 
             @Behaviors.receive_message
-            def idle(msg: Cmd) -> Behavior[Cmd]:
+            def idle(msg: VerifierCmd) -> Behavior[VerifierCmd]:
                 probe.ref.tell("stashing")
                 return Behaviors.with_stash(1, stashing)
 
@@ -536,3 +582,54 @@ async def test_a_watcher_stopping_with_a_queued_terminated_dead_letters_nothing_
         released.set()
         await probe.expect_terminated(watcher)
         await dead.expect_no_message(0.1)
+
+
+def restarting_parent(report: ActorRef[object]) -> Behavior[WatcherCmd]:
+    """Spawns and watches a child that stops on any message, reports the child, and fails on
+    ``"boom"``; restarted on failure."""
+
+    @Behaviors.setup
+    def setup(ctx: ActorContext[WatcherCmd]) -> Behavior[WatcherCmd]:
+        child = ctx.spawn_anonymous(Behaviors.receive_message(lambda _m: Behaviors.stopped()))
+        ctx.watch(child)
+        report.tell(child)
+
+        async def on_message(
+            _ctx: ActorContext[WatcherCmd], msg: WatcherCmd
+        ) -> Behavior[WatcherCmd]:
+            match msg:
+                case Hold(released):
+                    report.tell("held")
+                    await released.wait()
+                case "boom":
+                    raise ValueError("boom")
+                case _:
+                    pass
+            return Behaviors.same
+
+        def on_signal(_ctx: ActorContext[WatcherCmd], sig: Signal) -> Behavior[WatcherCmd]:
+            if isinstance(sig, Terminated):
+                report.tell(("terminated", sig.ref))
+            return Behaviors.same
+
+        return Behaviors.receive(on_message).receive_signal(on_signal)
+
+    return Behaviors.supervise(setup).on_failure(SupervisorStrategy.restart())
+
+
+async def test_a_queued_terminated_reaches_the_restarted_behavior():
+    """A restart keeps what is queued: the death of a child of the failed incarnation, queued
+    before the failure, is delivered to the new one, as in Pekko, whose typed restart leaves
+    the classic Terminated in the mailbox and in terminatedQueued."""
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[object] = testkit.create_test_probe()
+        parent = testkit.spawn(restarting_parent(probe.ref))
+        old_child = cast(ActorRef[str], await probe.receive_message())
+        released = await hold(parent, probe)
+        parent.tell("boom")
+        old_child.tell("stop")
+        await probe.expect_terminated(old_child)  # the parent has been sent the death notice
+        released.set()
+        new_child = await probe.receive_message()  # the restart's setup, before the death
+        assert new_child != old_child
+        await probe.expect_message(("terminated", old_child))

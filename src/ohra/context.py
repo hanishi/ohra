@@ -78,9 +78,10 @@ class ActorContext[T]:
         self._cell.watch(ref, None)
 
     def watch_with(self, ref: ActorRef[Any], msg: T) -> None:
-        """Receive msg as an ordinary message when ref stops. Watching ref again with an equal
-        message does nothing; with another one, or with ``watch``, raises RuntimeError, as Pekko's
-        IllegalStateException: unwatch first."""
+        """Receive msg as an ordinary message when ref stops, after the messages already in the
+        mailbox, as in Pekko. Watching ref again with an equal message does nothing; with another
+        one, or with ``watch``, raises RuntimeError, as Pekko's IllegalStateException: unwatch
+        first."""
         self._cell.watch(ref, (msg,))
 
     def unwatch(self, ref: ActorRef[Any]) -> None:

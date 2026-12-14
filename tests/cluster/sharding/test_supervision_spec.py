@@ -24,11 +24,7 @@ Differences from the Scala spec:
 - ``Response(self, parentSupervisor)`` is ``Response(self_ref)``: typed has no
   ``parentSupervisor``, so the test watches the entity itself;
 - ``EventFilter.debug("passy: Passivation started for [10]", occurrences = 1)`` is ``caplog``
-  at DEBUG, but waits for the shard's ``"passy: Entity [10] terminated"`` instead. With no
-  backoff supervisor parent that outlives the child, the shard sees the entity's Terminated
-  (a system message, so first) before the ``Passivate``, as Pekko's shard would, and logs
-  ``Unknown entity passivating`` rather than ``Passivation started``. The wait still shows the
-  shard has seen the stop before the next ``Hello``;
+  at DEBUG, waiting for that line;
 - ids are 10 and the spec's ``id % 2`` shard resolver is ohra's ``number_of_shards=2``, so the
   shard is ``shard_id_of("10", 2)``, which the test checks the region hosts.
 """
@@ -132,7 +128,9 @@ async def allow_passivation_and_early_stop(caplog: pytest.LogCaptureFixture) -> 
             region.tell(ShardingEnvelope("10", PassivateNow()))
             # waiting only for the entity to stop would race the shard seeing the passivation
             await probe.expect_terminated(response.self_ref, 5)
-            await eventually(lambda: "passy: Entity [10] terminated" in caplog.text, timeout=3)
+            await eventually(
+                lambda: "passy: Passivation started for [10]" in caplog.text, timeout=3
+            )
 
         state: CurrentShardRegionState = await ask(region, GetShardRegionState, timeout=3)
         assert state.shard_ids == frozenset({shard_id_of("10", 2)})

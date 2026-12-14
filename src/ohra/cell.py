@@ -106,6 +106,16 @@ class _DeathNotify:
 
 
 @dataclass(frozen=True, slots=True)
+class _TerminatedQueued:
+    """Pekko's ``self.tell(Terminated(...))`` in ``watchedActorTerminated``: the death of
+    ``ref``, queued behind the messages already in the mailbox. ``signal`` is what it delivers
+    unless the watch had a termination message. It takes no capacity and is never dropped."""
+
+    ref: ActorRef[Any]
+    signal: Terminated
+
+
+@dataclass(frozen=True, slots=True)
 class _RemoveFunctionRef:
     """Pekko's ``removeFunctionRef``: ``ref``, one of this actor's function refs, stops."""
 
@@ -127,6 +137,11 @@ def _sent(msg: object) -> object:
 _DROP = object()
 _NOT_WATCHED = object()
 _POISON = object()  # a user-queue stop: processed in order, after the messages ahead of it
+
+
+def _takes_capacity(msg: object) -> bool:
+    """False for a queued stop or death: not a message, and not counted by a bounded mailbox."""
+    return msg is not _POISON and not isinstance(msg, _TerminatedQueued)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -328,6 +343,9 @@ class ActorCell[T]:
         self._function_ref_names = itertools.count()
         # Pekko's DeathWatch: what this actor watches, by ref, with its termination message
         self.watching: dict[ActorRef[Any], tuple[T] | None] = {}
+        # Pekko's terminatedQueued: a death queued as a _TerminatedQueued, with the watch's
+        # termination message; unwatch removes it, so the queued one is dropped
+        self._terminated_queued: dict[ActorRef[Any], tuple[T] | None] = {}
         # who watches this actor's own ref and each of its function refs
         self.watched_by: dict[ActorRef[Any], set[Watcher]] = {}
         self.failure: BaseException | None = None
@@ -335,6 +353,7 @@ class ActorCell[T]:
         self.terminated = False
         # a _POISON sits in _user: it takes no capacity and is never evicted
         self._poisoned = False
+        self._queued_terminations = 0  # the _TerminatedQueued in _user, outside the capacity too
         # the replays in progress, innermost last; see _replay
         self._replays: list[_Replay | None] = []
         self._initial = behavior
@@ -364,11 +383,10 @@ class ActorCell[T]:
                     self.system.dead_letter(_sent(msg), self.ref)
                     return
                 case "drop_old":
-                    victim = self._user.popleft()
-                    # the oldest real message goes, the pending stop stays in front
-                    if victim is _POISON:
-                        victim = self._user.popleft()
-                        self._user.appendleft(_POISON)
+                    # the oldest real message goes; a pending stop or a queued death stays
+                    i = next(i for i, m in enumerate(self._user) if _takes_capacity(m))
+                    victim = self._user[i]
+                    del self._user[i]
                     self.system.dead_letter(_sent(victim), self.ref)
                 case "fail":
                     raise MailboxOverflowError(f"mailbox of {self.path} is full ({cap})")
@@ -376,7 +394,7 @@ class ActorCell[T]:
         self._wake()
 
     def _occupancy(self) -> int:
-        return len(self._user) - self._poisoned
+        return len(self._user) - self._poisoned - self._queued_terminations
 
     def send_adapted(self, thunk: Callable[[], object], sent: object) -> None:
         self.send_user(_Adapted(thunk, sent))
@@ -538,6 +556,7 @@ class ActorCell[T]:
         from .remote.sysmsg import Unwatch
 
         was_watching = self.watching.pop(ref, _NOT_WATCHED) is not _NOT_WATCHED
+        self._terminated_queued.pop(ref, None)  # a death queued already is dropped
         if isinstance(ref, PromiseRef):
             ref.remove_watcher(self)
         elif isinstance(ref, RemoteRef):
@@ -561,6 +580,8 @@ class ActorCell[T]:
             elif is_local_actor(ref):
                 _cell_of(ref).send_sys(_Unwatch(self, ref))
         self.watching.clear()
+        self._terminated_queued.clear()
+        self._queued_terminations = 0  # _finish has emptied _user already
 
     def _maintain_address_terminated_subscription(self) -> None:
         """Pekko's ``maintainAddressTerminatedSubscription``: subscribed to the system's
@@ -663,6 +684,10 @@ class ActorCell[T]:
                     await self._system_message(self._sys.popleft())
                 elif self._user:
                     msg = self._user.popleft()
+                    if isinstance(msg, _TerminatedQueued):
+                        self._queued_terminations -= 1
+                        await self._received_terminated(msg)
+                        continue
                     self._release_slot()
                     if isinstance(msg, _Adapted):
                         try:
@@ -733,9 +758,9 @@ class ActorCell[T]:
 
                     if isinstance(ref, RemoteRef):  # Pekko's watchedActorTerminated
                         self._maintain_address_terminated_subscription()
-                    if custom is not None:
-                        self._set(await self._deliver(self._behavior, custom[0]))
-                    else:
+                    # Pekko's isTerminating, mirrored: this loop ends before _finish sets
+                    # stopping, so it never is here
+                    if not self.stopping:  # queued behind the messages already in the mailbox
                         sig = (
                             ChildFailed(ref, failure)
                             if failure is not None and cell is not None and cell.parent is self
@@ -745,11 +770,23 @@ class ActorCell[T]:
                                 _address_terminated=m.address_terminated,
                             )
                         )
-                        self._set(await self._signal(self._behavior, sig))
+                        self._terminated_queued.setdefault(ref, custom)
+                        self._user.append(_TerminatedQueued(ref, sig))
+                        self._queued_terminations += 1
             case _BackoffRestart() | _ResetRestartCount():
                 self._set(await self._signal(self._behavior, m))
             case _:
                 self.log.warning("unknown system message %r", m)
+
+    async def _received_terminated(self, t: _TerminatedQueued) -> None:
+        """Pekko's ``receivedTerminated``: delivered only if not unwatched since it was queued."""
+        if t.ref not in self._terminated_queued:
+            return
+        custom = self._terminated_queued.pop(t.ref)
+        if custom is not None:
+            self._set(await self._deliver(self._behavior, custom[0]))
+        else:
+            self._set(await self._signal(self._behavior, t.signal))
 
     # --- behavior interpretation ---------------------------------------------------
 
@@ -881,9 +918,9 @@ class ActorCell[T]:
         wrap: Callable[[Any], Any] | None = None,
     ) -> None:
         """Empty ``msgs`` (or its first ``limit``) into dead letters, each passed through
-        ``wrap``. A queued stop or signal is not a message: it goes quietly."""
+        ``wrap``. A queued stop, death or signal is not a message: it goes quietly."""
         for _ in range(len(msgs) if limit is None else limit):
-            if (msg := msgs.popleft()) is not _POISON and not isinstance(msg, Signal):
+            if _takes_capacity(msg := msgs.popleft()) and not isinstance(msg, Signal):
                 self.system.dead_letter(_sent(msg if wrap is None else wrap(msg)), self.ref)
 
     async def _deliver(self, b: Behavior[T], msg: Any) -> Behavior[T]:

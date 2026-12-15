@@ -375,6 +375,31 @@ async def test_commands_before_the_initial_cleanup_are_handled_in_order() -> Non
         await state_probe.expect_message(State(4, 1, {}, tuple(msgs)))
 
 
+async def test_commands_before_a_failed_initial_cleanup_are_handled_after_the_restart() -> None:
+    async with kit() as (testkit, time, writes):
+        store = ProbedStore(writes.ref, fail_saves=1)
+        old = now_millis() - 70000
+        store.states[PID] = (State(1, 1, {"q1": (1, old)}, ()), 1)
+        ack: TestProbe[StoreMessageSentAck] = testkit.create_test_probe()
+        state_probe: TestProbe[State[str]] = testkit.create_test_probe()
+        msgs = [MessageSent(n, f"m{n}", True, NO_QUALIFIER, old) for n in (1, 2, 3)]
+        settings = DurableStateProducerQueue.Settings(
+            restart_max_backoff=0.01, cleanup_unused_after=0.1
+        )
+
+        queue = spawn_queue(testkit, store, settings)
+        queue.tell(LoadState(state_probe.ref))
+        for msg in msgs:
+            queue.tell(StoreMessageSent(msg, ack.ref))
+        queue.tell(LoadState(state_probe.ref))
+        await restarted(time, lambda: store.loads, 2)  # the cleanup's write failed
+
+        await state_probe.expect_message(State(1, 1, {}, ()))
+        for n in (1, 2, 3):
+            await ack.expect_message(StoreMessageSentAck(n))
+        await state_probe.expect_message(State(4, 1, {}, tuple(msgs)))
+
+
 async def test_a_failed_save_is_retried_after_a_restart() -> None:
     async with kit() as (testkit, time, writes):
         store = ProbedStore(writes.ref, fail_saves=1)

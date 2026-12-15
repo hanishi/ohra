@@ -201,7 +201,9 @@ def _queue(
                             if not old:
                                 return stash.unstash_all(running(state))
                             ctx.log.debug("Initial cleanup [%s]", ",".join(sorted(old)))
-                            return queue(state.cleanup(old))  # unstashed once written
+                            # the stashed commands go to the write's own stash, which a
+                            # restart after a failed write keeps, as Pekko's stash survives
+                            return stash.unstash_all(queue(state.cleanup(old)))
                         case _:
                             if stash.is_full:
                                 ctx.system.dropped(

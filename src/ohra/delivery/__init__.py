@@ -2,6 +2,12 @@
 
 from .consumer_controller import ConsumerController
 from .durable_producer_queue import DurableProducerQueue
+from .durable_state_producer_queue import DurableStateProducerQueue
 from .producer_controller import ProducerController
 
-__all__ = ["ConsumerController", "DurableProducerQueue", "ProducerController"]
+__all__ = [
+    "ConsumerController",
+    "DurableProducerQueue",
+    "DurableStateProducerQueue",
+    "ProducerController",
+]

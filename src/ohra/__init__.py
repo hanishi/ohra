@@ -123,7 +123,12 @@ from .cluster.sbr import (
 from .cluster.receptionist import ClusterReceptionistSettings
 from .cluster.singleton import ClusterSingleton, ClusterSingletonSettings, SingletonActor
 from .context import ActorContext
-from .delivery import ConsumerController, DurableProducerQueue, ProducerController
+from .delivery import (
+    ConsumerController,
+    DurableProducerQueue,
+    DurableStateProducerQueue,
+    ProducerController,
+)
 from .discovery import ConfigServiceDiscovery, Lookup, Resolved, ResolvedTarget, ServiceDiscovery
 from .coordinated_shutdown import (
     ActorSystemTerminateReason,
@@ -286,6 +291,7 @@ __all__ = [
     "DownAll",
     "Dropped",
     "DurableProducerQueue",
+    "DurableStateProducerQueue",
     "Entity",
     "EntityContext",
     "EntityRef",

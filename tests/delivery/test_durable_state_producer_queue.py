@@ -7,6 +7,7 @@ store, and a state kept in a ``SqliteStore``."""
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
@@ -109,14 +110,20 @@ class CountingSqliteStore(SqliteStore[DurableProducerQueue.State[Any]]):
         return await super().load(persistence_id)
 
 
-async def restarted(time: ManualTime, loads: Callable[[], int], n: int) -> None:
+async def restarted(
+    time: ManualTime, loads: Callable[[], int], n: int, timeout: float = 10.0
+) -> None:
     """Move manual time on until the store has been loaded ``n`` times: the restart that a
-    backoff timer starts, once the failure has reached the supervisor."""
-    for _ in range(300):
-        if loads() >= n:
-            return
+    backoff timer starts, once the failure has reached the supervisor. The deadline is in real
+    time, as a store in a thread (``SqliteStore``) answers in real time: a step of manual time
+    returns at once while the actor waits on it."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loads() < n:
+        if loop.time() > deadline:
+            raise AssertionError(f"{loads()} loads, {n} expected")
         await time.time_passes(0.01)
-    raise AssertionError(f"{loads()} loads, {n} expected")
+        await asyncio.sleep(0.005)  # let a store's thread answer
 
 
 def spawn_queue(

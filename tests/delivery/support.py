@@ -1,6 +1,7 @@
 """Apache Pekko's TestConsumer (TestConsumer.scala), TestProducer (TestProducer.scala),
-TestProducerWithAsk (TestProducerWithAsk.scala) and TestDurableProducerQueue
-(TestDurableProducerQueue.scala), which the delivery tests share. Test modules import it as a
+TestProducerWithAsk (TestProducerWithAsk.scala), TestProducerWorkPulling
+(TestProducerWorkPulling.scala) and TestDurableProducerQueue (TestDurableProducerQueue.scala),
+which the delivery tests share. Test modules import it as a
 module (``from . import support``), so pytest never collects its ``Test*`` names."""
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from ohra import (
     ProducerController,
     SupervisorStrategy,
     TimerScheduler,
+    WorkPullingProducerController,
 )
 from ohra.remote.serialization import Serialization
 from ohra.result import Failure, Success, Try
@@ -272,6 +274,36 @@ class TestProducer:
 
             if delay == 0:
                 return _active_no_delay(1)  # simulate fast producer
+
+            def with_timers(
+                timers: TimerScheduler[TestProducer.Command],
+            ) -> Behavior[TestProducer.Command]:
+                timers.start_timer_with_fixed_delay(_TICK, _TICK, delay)
+                return _idle(0)
+
+            return Behaviors.with_timers(with_timers)
+
+        return setup
+
+
+class TestProducerWorkPulling:
+    """Pekko's ``TestProducerWorkPulling``: ``TestProducer`` with a delay, started on a
+    work-pulling producer controller."""
+
+    @staticmethod
+    def apply(
+        delay: float, producer_controller: ActorRef[WorkPullingProducerController.Start[Job]]
+    ) -> Behavior[TestProducer.Command]:
+        @Behaviors.setup
+        def setup(ctx: ActorContext[TestProducer.Command]) -> Behavior[TestProducer.Command]:
+            def adapt(
+                req: WorkPullingProducerController.RequestNext[Job],
+            ) -> TestProducer.Command:
+                return TestProducer.RequestNext(req.send_next_to)
+
+            producer_controller.tell(
+                WorkPullingProducerController.Start(ctx.message_adapter(adapt))
+            )
 
             def with_timers(
                 timers: TimerScheduler[TestProducer.Command],

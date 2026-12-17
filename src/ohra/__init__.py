@@ -128,6 +128,7 @@ from .delivery import (
     DurableProducerQueue,
     DurableStateProducerQueue,
     ProducerController,
+    WorkPullingProducerController,
 )
 from .discovery import ConfigServiceDiscovery, Lookup, Resolved, ResolvedTarget, ServiceDiscovery
 from .coordinated_shutdown import (
@@ -430,6 +431,7 @@ __all__ = [
     "UnhandledMessage",
     "Unsubscribe",
     "WatchedActorTerminatedError",
+    "WorkPullingProducerController",
     "ask",
     "ask_with_status",
     "batching",

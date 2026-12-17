@@ -5,7 +5,8 @@ with the receptionist, and ManualTime keeps the child producer controllers' rese
 from firing. As Pekko's ``assertState``, the stored state is compared without its confirmation
 qualifiers, which are the child producer controllers' random names; Pekko's compares the
 unconfirmed messages with themselves, so the expected unconfirmed messages here are the ones
-actually stored."""
+actually stored. The last two tests cover a worker that leaves while a job is being stored for it,
+where ohra asks the producer again for a job from the producer and Pekko does not."""
 
 from __future__ import annotations
 
@@ -318,5 +319,81 @@ async def test_hands_over_and_resends_unconfirmed_when_a_worker_is_unregistered(
         )
 
         worker2.stop()
+        await await_workers_registered(testkit, controller, 0)
+        await testkit.stop(controller)
+
+
+async def test_resends_a_job_whose_worker_left_before_storage_and_asks_the_producer_again() -> (
+    None
+):
+    async with kit() as (testkit, time):
+        # the queue answers after 1 s, so a worker can leave while a job is being stored
+        durable: Behavior[DurableQueueCommand] = support.test_durable_producer_queue(1.0, [])
+        controller = spawn_controller(testkit, durable)
+        producer: TestProbe[RequestNext] = testkit.create_test_probe()
+        controller.tell(WorkPullingProducerController.Start(producer.ref))
+        await time.time_passes(1.0)  # LoadState
+
+        worker1 = register_worker(testkit)
+        await await_workers_registered(testkit, controller, 1)
+        (await producer.receive_message()).send_next_to.tell(Job("msg-1"))
+        await await_workers_registered(testkit, controller, 1)  # msg-1 is being stored for worker1
+        worker1.stop()
+        await await_workers_registered(testkit, controller, 0)
+        await time.time_passes(1.0)  # stored, but worker1 has left: msg-1 waits for a worker
+        await time.expect_no_message_for(0.1, worker1)
+
+        worker2 = register_worker(testkit)
+        await await_workers_registered(testkit, controller, 1)
+        await time.time_passes(1.0)  # msg-1 stored again, for worker2
+        seq_msg1 = await expect_job(worker2, "msg-1")
+        seq_msg1.producer_controller.tell(Request(1, 10, True, False))
+        await time.expect_no_message_for(2.0, worker2)  # once only
+
+        # the producer's request went to msg-1, so it is asked for the next job
+        await producer.receive_message()
+
+        worker2.stop()
+        await await_workers_registered(testkit, controller, 0)
+        await testkit.stop(controller)
+
+
+async def test_a_resent_job_whose_worker_left_before_storage_does_not_ask_the_producer_twice() -> (
+    None
+):
+    async with kit() as (testkit, time):
+        # the queue answers after 1 s, so a worker can leave while a job is being stored
+        durable: Behavior[DurableQueueCommand] = support.test_durable_producer_queue(1.0, [])
+        controller = spawn_controller(testkit, durable)
+        producer: TestProbe[RequestNext] = testkit.create_test_probe()
+        controller.tell(WorkPullingProducerController.Start(producer.ref))
+        await time.time_passes(1.0)  # LoadState
+
+        worker1 = register_worker(testkit)
+        await await_workers_registered(testkit, controller, 1)
+        (await producer.receive_message()).send_next_to.tell(Job("msg-1"))
+        await await_workers_registered(testkit, controller, 1)  # msg-1 is being stored
+        await time.time_passes(1.0)
+        seq_msg1 = await expect_job(worker1, "msg-1")
+        seq_msg1.producer_controller.tell(Request(0, 10, True, False))  # nothing confirmed
+        await producer.receive_message()  # the producer holds this request to the end
+
+        worker2 = register_worker(testkit)
+        await await_workers_registered(testkit, controller, 2)
+        # msg-1 is handed over to worker2, which leaves while it is being stored
+        worker1.stop()
+        await await_workers_registered(testkit, controller, 1)
+        worker2.stop()
+        await await_workers_registered(testkit, controller, 0)
+        await time.time_passes(1.0)
+
+        worker3 = register_worker(testkit)
+        await await_workers_registered(testkit, controller, 1)
+        await time.time_passes(1.0)  # msg-1 stored again, for worker3
+        seq_msg1 = await expect_job(worker3, "msg-1")
+        seq_msg1.producer_controller.tell(Request(1, 10, True, False))
+        await time.expect_no_message_for(0.1, producer)
+
+        worker3.stop()
         await await_workers_registered(testkit, controller, 0)
         await testkit.stop(controller)

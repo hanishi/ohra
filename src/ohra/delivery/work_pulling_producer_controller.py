@@ -452,7 +452,17 @@ def _work_pulling_producer_controller_impl(
                     ctx.self.tell(
                         _ResendDurableMsg(msg, preselected.confirmation_qualifier, total_seq_nr)
                     )
-                    return s
+                    # Unlike Apache Pekko, which returns the state unchanged: a job from the
+                    # producer (not handed over) has used the producer's request, so it is asked
+                    # again when a worker has demand, and the preselection is dropped. Pekko
+                    # keeps requested and the producer is never asked again.
+                    return replace(
+                        s,
+                        requested=s.requested if was_stashed else False,
+                        preselected_workers={
+                            k: v for k, v in s.preselected_workers.items() if k != total_seq_nr
+                        },
+                    )
                 out_key, out = preselected.out_key, selected_out
             else:
                 selected = select_worker()

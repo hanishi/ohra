@@ -156,11 +156,12 @@ async def test_every_number_is_processed_once_in_order(testkit: ActorTestKit):
         a, b = b, a + b
 ```
 
-`pytest examples/reliable_delivery` prints `2 passed`.
+`pytest examples/reliable_delivery` prints `3 passed`, with the durable queue's test [below](#a-durable-queue-on-a-store).
 
 > **Coming from Apache Pekko**
 >
 > - The API is actor-typed's `pekko.actor.typed.delivery` in snake_case: `ProducerController`, `ConsumerController` and `DurableProducerQueue`, each with its messages nested in it, importable from `ohra` and `ohra.delivery`.
+> - `EventSourcedProducerQueue[A](persistenceId)` is `DurableStateProducerQueue.apply(persistence_id, store)`: the same queue, with its state written to a durable-state store, as ohra has no event sourcing.
 > - `ProducerController[A](producerId, durableQueueBehavior = None)` is `ProducerController.apply(producer_id)`, and `ConsumerController[A]()` is `ConsumerController.apply()`, each taking `A` from the annotation. `ConsumerController.Confirmed`, an object, is the value `ConsumerController.CONFIRMED`.
 > - The settings are frozen dataclasses passed to `apply`, with durations in seconds, not `pekko.reliable-delivery` in the config.
 > - Only point to point is ported: there is no `WorkPullingProducerController`, `ShardingProducerController` or `ShardingConsumerController` yet, and large messages are not chunked. [Appendix B](appendix-deviations.md) has the full list.
@@ -303,9 +304,76 @@ The producer controller asks with a timeout of `durable_queue_request_timeout` s
 
 `State(current_seq_nr, highest_confirmed_seq_nr, confirmed_seq_nr, unconfirmed)` is what the queue holds, and `State.empty()` is the state of a new producer. Its `add_message_sent`, `confirmed` and `cleanup` return the state after a store, a confirmation and a cleanup, as a queue applies them. The confirmation qualifier is `DurableProducerQueue.NO_QUALIFIER` for point to point.
 
-ohra ships no durable queue implementation yet; one on durable state is to come. `test_durable_producer_queue` in [`tests/delivery/support.py`](../../tests/delivery/support.py), Pekko's `TestDurableProducerQueue`, is an in-memory one that the tests use. A durable queue costs a store before every message, so use one only where losing the unconfirmed messages on a crash is not acceptable.
+A durable queue costs a store before every message, so use one only where losing the unconfirmed messages on a crash is not acceptable. `test_durable_producer_queue` in [`tests/delivery/support.py`](../../tests/delivery/support.py), Pekko's `TestDurableProducerQueue`, is an in-memory one for tests of your own.
+
+### A durable queue on a store
+
+`DurableStateProducerQueue.apply(persistence_id, store, settings=None)` is Pekko's `EventSourcedProducerQueue` on [persistence](03-persistence.md): its `State` is saved with `Behaviors.persisted` to any `Store`, `SqliteStore` on one host and `PostgresStore` on a cluster. This is [`test_durable_queue.py`](../../examples/reliable_delivery/test_durable_queue.py): a producer controller stopped before the consumer confirmed anything, and started again on the same queue, sends both messages again:
+
+```python
+from pathlib import Path
+
+from ohra import (
+    ActorRef,
+    ConsumerController,
+    DurableProducerQueue,
+    DurableStateProducerQueue,
+    ProducerController,
+    SqliteStore,
+)
+from ohra.testkit import ActorTestKit, TestProbe
+
+
+async def test_unconfirmed_messages_survive_a_restart(testkit: ActorTestKit, tmp_path: Path):
+    store = SqliteStore[DurableProducerQueue.State[str]](tmp_path / "queue.db")
+    producer: TestProbe[ProducerController.RequestNext[str]] = testkit.create_test_probe()
+    consumer: TestProbe[ConsumerController.Delivery[str]] = testkit.create_test_probe()
+
+    def start() -> tuple[
+        ActorRef[ProducerController.Command[str]], ActorRef[ConsumerController.Command[str]]
+    ]:
+        producer_controller: ActorRef[ProducerController.Command[str]] = testkit.spawn(
+            ProducerController.apply("orders", DurableStateProducerQueue.apply("orders", store))
+        )
+        producer_controller.tell(ProducerController.Start(producer.ref))
+        consumer_controller: ActorRef[ConsumerController.Command[str]] = testkit.spawn(
+            ConsumerController.apply()
+        )
+        consumer_controller.tell(ConsumerController.Start(consumer.ref))
+        consumer_controller.tell(
+            ConsumerController.RegisterToProducerController(producer_controller)
+        )
+        return producer_controller, consumer_controller
+
+    producer_controller, consumer_controller = start()
+    (await producer.receive_message()).send_next_to.tell("a")
+    (await producer.receive_message()).send_next_to.tell("b")
+    await producer.receive_message()  # "b" is stored too
+    assert (await consumer.receive_message()).message == "a"  # but not confirmed
+    await testkit.stop(producer_controller)
+    await testkit.stop(consumer_controller)
+
+    start()
+    for expected in ("a", "b"):
+        delivery = await consumer.receive_message()
+        assert delivery.message == expected
+        delivery.confirm_to.tell(ConsumerController.CONFIRMED)
+```
+
+- **The whole state is written, every time.** Pekko's queue stores an event for each message and each confirmation; ohra has no events, so it writes the whole `State` before each message is sent and after each confirmation. A write costs more the more messages are unconfirmed, which the flow control window bounds.
+- **One producer per `persistence_id`.** Two producers must not use one id at the same time. Run the producer as a [cluster singleton](06-singleton.md), or give each node an id of its own. A second writer's save fails with `RevisionConflictError`, and its queue restarts and reloads.
+- **The messages must fit the store's codec.** The default codec is pickle, so a message must pickle. One that does not makes the write fail.
+- **A failing store restarts the queue with backoff**, from 1 second (or `restart_max_backoff`, if less) up to `restart_max_backoff`. It reloads what was committed. The producer controller asks again on its timeout, and a `StoreMessageSent` the store had committed before it failed is acknowledged, not stored twice. If the store stays down, the producer controller gives up after `durable_queue_retry_attempts` and fails.
+- **Old confirmation entries are removed.** The queue keeps the highest confirmed number for each confirmation qualifier. An entry unused for `cleanup_unused_after` is removed once its qualifier has no unconfirmed message, checked when the queue starts and every `cleanup_unused_after / 2` after. Point to point has one qualifier, `NO_QUALIFIER`; work pulling and sharding have one for each worker or entity.
 
 ### Settings
+
+`DurableStateProducerQueue.Settings`, with Pekko's defaults:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `restart_max_backoff` | `10.0` | seconds: the longest backoff before the queue restarts after a store failure |
+| `cleanup_unused_after` | `3600.0` | seconds a confirmation entry may go unused before it is removed |
 
 `ProducerController.Settings`, with Pekko's defaults:
 

@@ -61,7 +61,7 @@ class WorkPullingProducerController:
         reply_to: ActorRef[Done]
 
     @dataclass(frozen=True, slots=True)
-    class GetWorkerStats[A]:
+    class GetWorkerStats:
         reply_to: ActorRef[WorkPullingProducerController.WorkerStats]
 
     @dataclass(frozen=True, slots=True)
@@ -81,7 +81,7 @@ class WorkPullingProducerController:
         )
 
     type Command[A] = (
-        WorkPullingProducerController.Start[A] | WorkPullingProducerController.GetWorkerStats[A]
+        WorkPullingProducerController.Start[A] | WorkPullingProducerController.GetWorkerStats
     )
 
     @staticmethod

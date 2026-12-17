@@ -161,6 +161,41 @@ async def test_resends_unconfirmed_to_another_worker_if_a_worker_dies() -> None:
         await testkit.stop(controller)
 
 
+async def test_jobs_returned_while_no_worker_is_registered_wait_for_one() -> None:
+    """ohra's own: without a durable queue, jobs returned from a stopped worker wait until a
+    worker registers, are delivered once each, and the producer is not asked twice."""
+    async with kit() as (testkit, time):
+        controller = spawn_controller(testkit)
+        producer: TestProbe[RequestNext] = testkit.create_test_probe()
+        controller.tell(WorkPullingProducerController.Start(producer.ref))
+        worker1 = register_worker(testkit)
+        await await_workers_registered(testkit, controller, 1)
+
+        reply: TestProbe[Done] = testkit.create_test_probe()
+        (await producer.receive_message()).ask_next_to.tell(
+            MessageWithConfirmation(Job("1"), reply.ref)
+        )
+        seq_msg1 = await expect_job(worker1, "1")
+        seq_msg1.producer_controller.tell(Request(0, 10, True, False))
+        (await producer.receive_message()).send_next_to.tell(Job("2"))
+        await expect_job(worker1, "2")
+        await producer.receive_message()  # the RequestNext the controller is left waiting on
+
+        worker1.stop()
+        await await_workers_registered(testkit, controller, 0)
+        await time.expect_no_message_for(0.1, reply, producer)
+
+        worker2 = register_worker(testkit)
+        await await_workers_registered(testkit, controller, 1)
+        first = await expect_job(worker2, "1")
+        first.producer_controller.tell(Request(1, 10, True, False))
+        await expect_job(worker2, "2")
+        await time.expect_no_message_for(0.1, worker2)
+        await reply.expect_message(Done())
+        await time.expect_no_message_for(0.1, reply, producer)
+        await testkit.stop(controller)
+
+
 async def test_replies_to_message_with_confirmation() -> None:
     async with kit() as (testkit, time):
         controller = spawn_controller(testkit)

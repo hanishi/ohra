@@ -595,13 +595,13 @@ The workers with demand may all leave between the `RequestNext` and the job. The
 
 `GetWorkerStats(reply_to)` is answered with `WorkerStats(number_of_workers)`, the workers registered at the moment.
 
-### Ask from the producer
+### Ask from the producer with work pulling
 
 A job sent as `MessageWithConfirmation(message, reply_to)` to the `RequestNext`'s `ask_next_to` is replied with `Done` once the worker has confirmed it, or, with a durable queue, once the job is stored. An actor asks with `ctx.ask(request.ask_next_to, lambda reply_to: WorkPullingProducerController.MessageWithConfirmation(job, reply_to), adapt, timeout)`, as with a producer controller. The reply does not replace the `RequestNext`.
 
 ### When a worker leaves
 
-A worker leaves when its consumer controller stops, or when its node leaves the cluster or is downed and removed, since the receptionist drops its registration then. The work-pulling controller stops that worker's producer controller and sends the jobs the worker had not confirmed to the other workers, in any order. The old worker may have processed some of them before it left, so they may be processed twice. A worker on an unreachable node stays registered, and keeps its unconfirmed jobs, until its node is downed and removed.
+A worker leaves when its consumer controller stops, or when its node leaves the cluster or is downed and removed, since the receptionist drops its registration then. The work-pulling controller stops that worker's producer controller and sends the jobs the worker had not confirmed to the other workers, in any order. When no other worker has demand they wait in the same buffer as the producer's jobs, and count toward `buffer_size`, so a `buffer_size` below a worker's flow-control window can end in the full-buffer `ValueError`. The old worker may have processed some of them before it left, so they may be processed twice. A worker on an unreachable node stays registered, and keeps its unconfirmed jobs, until its node is downed and removed.
 
 ### Work pulling delivery semantics
 
@@ -635,7 +635,7 @@ A job that is handed over from a worker that left is stored again, with its new 
 
 ### Work pulling across nodes
 
-The jobs cross nodes inside each worker's `SequencedMessage`, so their type must be `@remotable` ([chapter 4](04-remoting.md)). [`tests/delivery/test_work_pulling_cluster.py`](../../tests/delivery/test_work_pulling_cluster.py) runs the work-pulling controller on one node and a worker on another, and makes that node leave, so that its unconfirmed jobs go to a worker on the first node.
+The jobs cross nodes inside each worker's `SequencedMessage`, so their type must be `@remotable` ([chapter 4](04-remoting.md)). One that is not fails that worker's producer controller with `SerializationError`, and it stops. The work-pulling controller does not watch its children, as in Pekko, so the worker stays registered with the job unconfirmed and no demand: `GetWorkerStats` still counts it, it gets no more jobs, and its job is not handed over until the worker deregisters. With only remote workers the producer is never asked again, and the only sign is one actor-failure log. [`tests/delivery/test_work_pulling_cluster.py`](../../tests/delivery/test_work_pulling_cluster.py) runs the work-pulling controller on one node and a worker on another, and makes that node leave, so that its unconfirmed jobs go to a worker on the first node.
 
 ### Work pulling settings
 

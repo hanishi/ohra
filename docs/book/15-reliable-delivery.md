@@ -14,7 +14,7 @@ Two actors sit between the producer and the consumer. The producer sends to a **
 
 The consumer controller drives the flow. It tells the producer controller how many messages it may send, the **flow control window**, and asks for more as the consumer confirms them. The producer controller tells the producer each time it may send one more message, so a fast producer waits for a slow consumer instead of burying it. A lost message shows up as a gap in the numbers, or as silence, and the consumer controller asks for the missing messages again; duplicates are dropped by their numbers.
 
-As long as neither side crashes, every message is processed once, in the order it was sent. `ohra.delivery` is Apache Pekko's reliable delivery, point to point: one producer and one consumer. Work pulling and sharding are not ported yet.
+As long as neither side crashes, every message is processed once, in the order it was sent. `ohra.delivery` is Apache Pekko's reliable delivery: point to point, one producer and one consumer, and [work pulling](#work-pulling), one producer and a changing pool of workers. Sharding is not ported yet.
 
 ## A first example
 
@@ -156,15 +156,15 @@ async def test_every_number_is_processed_once_in_order(testkit: ActorTestKit):
         a, b = b, a + b
 ```
 
-`pytest examples/reliable_delivery` prints `3 passed`, with the durable queue's test [below](#a-durable-queue-on-a-store).
+`pytest examples/reliable_delivery` prints `4 passed`, with the durable queue's test [below](#a-durable-queue-on-a-store) and the [work-pulling example](#work-pulling)'s.
 
 > **Coming from Apache Pekko**
 >
-> - The API is actor-typed's `pekko.actor.typed.delivery` in snake_case: `ProducerController`, `ConsumerController` and `DurableProducerQueue`, each with its messages nested in it, importable from `ohra` and `ohra.delivery`.
+> - The API is actor-typed's `pekko.actor.typed.delivery` in snake_case: `ProducerController`, `ConsumerController`, `WorkPullingProducerController` and `DurableProducerQueue`, each with its messages nested in it, importable from `ohra` and `ohra.delivery`.
 > - `EventSourcedProducerQueue[A](persistenceId)` is `DurableStateProducerQueue.apply(persistence_id, store)`: the same queue, with its state written to a durable-state store, as ohra has no event sourcing.
-> - `ProducerController[A](producerId, durableQueueBehavior = None)` is `ProducerController.apply(producer_id)`, and `ConsumerController[A]()` is `ConsumerController.apply()`, each taking `A` from the annotation. `ConsumerController.Confirmed`, an object, is the value `ConsumerController.CONFIRMED`.
+> - `ProducerController[A](producerId, durableQueueBehavior = None)` is `ProducerController.apply(producer_id)`, `WorkPullingProducerController[A](producerId, workerServiceKey, durableQueueBehavior = None)` is `WorkPullingProducerController.apply(producer_id, worker_service_key)`, and `ConsumerController[A]()` is `ConsumerController.apply()`, each taking `A` from the annotation or the service key. `ConsumerController.Confirmed`, an object, is the value `ConsumerController.CONFIRMED`.
 > - The settings are frozen dataclasses passed to `apply`, with durations in seconds, not `pekko.reliable-delivery` in the config.
-> - Only point to point is ported: there is no `WorkPullingProducerController`, `ShardingProducerController` or `ShardingConsumerController` yet, and large messages are not chunked. [Appendix B](appendix-deviations.md) has the full list.
+> - Point to point and work pulling are ported: there is no `ShardingProducerController` or `ShardingConsumerController` yet, and large messages are not chunked. [Appendix B](appendix-deviations.md) has the full list.
 
 ## How it works
 
@@ -406,6 +406,252 @@ consumer_controller: Behavior[ConsumerController.Command[str]] = ConsumerControl
 ### Limits
 
 Each message crosses as one frame, as every message does, so it has to fit in remoting's 16 MiB frame, and a large one holds up the connection, heartbeats included, while it is written. Pekko can split large messages into chunks; ohra does not, so send a key to data stored elsewhere instead.
+
+## Work pulling
+
+In work pulling, workers pull jobs from a shared work manager at their own pace, where a manager that pushed jobs to them would not know how busy each one is. Each job goes to one of the workers that have asked for one, chosen at random, so two jobs in a row may go to two workers and be processed in any order. Use it where the order of the jobs does not matter.
+
+### The picture
+
+The producer sends its jobs to a `WorkPullingProducerController`. Each worker runs a consumer controller made with `ConsumerController.apply(service_key)`, which registers it with the [receptionist](02-actor-system.md#receptionist) under the key. The work-pulling controller subscribes to the same key, and for each worker that registers it spawns a child `ProducerController` and connects it to the worker's consumer controller. So each worker is point-to-point delivery, as above, and the work-pulling controller is the producer of all of them:
+
+```mermaid
+flowchart LR
+  P[producer] --> WPC[work-pulling producer controller]
+  WPC --> PC1[producer controller] --> CC1[consumer controller] --> W1[worker]
+  WPC --> PC2[producer controller] --> CC2[consumer controller] --> W2[worker]
+  CC1 -. registers .-> R[(receptionist)]
+  CC2 -. registers .-> R
+  WPC -. subscribes .-> R
+```
+
+Workers come and go with their registrations, from any node of the [cluster](05-cluster.md), as the cluster receptionist spreads them. The producer must be on the work-pulling controller's node, as with a producer controller, and each worker on its consumer controller's node.
+
+### An example
+
+Pekko's `WorkPullingDocExample`, in [`examples/reliable_delivery/image_converter.py`](../../examples/reliable_delivery/image_converter.py): image converters are the workers, and an image work manager hands them the conversion jobs. Each converter also tells each job it converted to `converted`, so that a test can see them:
+
+```python
+import uuid
+from dataclasses import dataclass
+
+from ohra import (
+    ActorContext,
+    ActorRef,
+    Behavior,
+    Behaviors,
+    ConsumerController,
+    ServiceKey,
+    StashBuffer,
+    WorkPullingProducerController,
+)
+
+
+@dataclass(frozen=True)
+class ConversionJob:
+    result_id: uuid.UUID
+    from_format: str
+    to_format: str
+    image: bytes
+
+
+# the worker
+
+SERVICE_KEY: ServiceKey[ConsumerController.Command[ConversionJob]] = ServiceKey("ImageConverter")
+
+
+@dataclass(frozen=True)
+class WrappedDelivery:
+    d: ConsumerController.Delivery[ConversionJob]
+
+
+def image_converter(converted: ActorRef[ConversionJob]) -> Behavior[WrappedDelivery]:
+    @Behaviors.setup
+    def setup(ctx: ActorContext[WrappedDelivery]) -> Behavior[WrappedDelivery]:
+        delivery_adapter = ctx.message_adapter(WrappedDelivery)
+        consumer_controller: ActorRef[ConsumerController.Command[ConversionJob]] = ctx.spawn(
+            ConsumerController.apply(SERVICE_KEY), "consumerController"
+        )
+        consumer_controller.tell(ConsumerController.Start(delivery_adapter))
+
+        @Behaviors.receive_message
+        def on_message(msg: WrappedDelivery) -> Behavior[WrappedDelivery]:
+            match msg:
+                case WrappedDelivery(ConsumerController.Delivery(job, confirm_to)):
+                    # convert the image, store the result under job.result_id
+                    converted.tell(job)
+                    # and when done, confirm
+                    confirm_to.tell(ConsumerController.CONFIRMED)
+                    return Behaviors.same
+
+        return on_message
+
+    return setup
+
+
+# the producer
+
+
+@dataclass(frozen=True)
+class Convert:
+    from_format: str
+    to_format: str
+    image: bytes
+
+
+@dataclass(frozen=True)
+class WrappedRequestNext:
+    r: WorkPullingProducerController.RequestNext[ConversionJob]
+
+
+type Command = Convert | WrappedRequestNext
+
+
+def image_work_manager() -> Behavior[Command]:
+    @Behaviors.setup
+    def setup(ctx: ActorContext[Command]) -> Behavior[Command]:
+        request_next_adapter = ctx.message_adapter(WrappedRequestNext)
+        producer_controller: ActorRef[WorkPullingProducerController.Command[ConversionJob]] = (
+            ctx.spawn(
+                WorkPullingProducerController.apply("workManager", SERVICE_KEY),
+                "producerController",
+            )
+        )
+        producer_controller.tell(WorkPullingProducerController.Start(request_next_adapter))
+        return Behaviors.with_stash(1000, lambda stash: wait_for_next(ctx, stash))
+
+    return setup
+
+
+def wait_for_next(ctx: ActorContext[Command], stash: StashBuffer[Command]) -> Behavior[Command]:
+    @Behaviors.receive_message
+    def on_message(msg: Command) -> Behavior[Command]:
+        match msg:
+            case WrappedRequestNext(request_next):
+                return stash.unstash_all(active(ctx, stash, request_next))
+            case Convert():
+                if stash.is_full:
+                    ctx.log.warning("Too many Convert requests.")
+                else:
+                    stash.stash(msg)
+                return Behaviors.same
+
+    return on_message
+
+
+def active(
+    ctx: ActorContext[Command],
+    stash: StashBuffer[Command],
+    request_next: WorkPullingProducerController.RequestNext[ConversionJob],
+) -> Behavior[Command]:
+    @Behaviors.receive_message
+    def on_message(msg: Command) -> Behavior[Command]:
+        match msg:
+            case Convert(from_format, to_format, image):
+                result_id = uuid.uuid4()
+                request_next.send_next_to.tell(
+                    ConversionJob(result_id, from_format, to_format, image)
+                )
+                return wait_for_next(ctx, stash)
+            case WrappedRequestNext():
+                raise RuntimeError("Unexpected RequestNext")
+
+    return on_message
+```
+
+- **The worker is a plain consumer.** `ConsumerController.apply(SERVICE_KEY)` registers the consumer controller with the receptionist, and the converter confirms each job as in point to point. It never names the work manager.
+- **`WorkPullingProducerController.apply(producer_id, worker_service_key)`** is the work-pulling controller's behavior, its `A` taken from the key. `Start(producer)` starts it, as a producer controller's `Start` does.
+- **`RequestNext(send_next_to, ask_next_to)`** comes each time the producer may send one job. It has no sequence numbers, as each worker's producer controller numbers its own.
+- **The work manager stashes** the `Convert` requests that come while it has no `RequestNext`, up to 1000, and sends one job for each `RequestNext`. The two `Start`s take message adapters, so that the `RequestNext` and the `Delivery` arrive in the work manager's and the converter's own protocols.
+
+The test, [`test_image_converter.py`](../../examples/reliable_delivery/test_image_converter.py), sends five images to a work manager with two converters, and checks that each is converted once:
+
+```python
+from image_converter import Convert, ConversionJob, image_converter, image_work_manager
+from ohra.testkit import ActorTestKit, TestProbe
+
+
+async def test_every_job_is_converted_once(testkit: ActorTestKit):
+    converted: TestProbe[ConversionJob] = testkit.create_test_probe()
+    testkit.spawn(image_converter(converted.ref))
+    testkit.spawn(image_converter(converted.ref))
+    manager = testkit.spawn(image_work_manager())
+
+    images = [bytes([n]) for n in range(5)]
+    for image in images:
+        manager.tell(Convert("png", "jpeg", image))
+
+    jobs = await converted.receive_messages(5)
+    assert sorted(job.image for job in jobs) == images
+    assert len({job.result_id for job in jobs}) == 5
+    await converted.expect_no_message()
+```
+
+### How the jobs flow
+
+The work-pulling controller sends the producer a `RequestNext` whenever any worker has demand, that is, whenever a worker's producer controller has asked it for a message. It sends the job to one of those workers at random, and asks again at once if another worker still has demand; otherwise it waits for the next worker to ask. A worker's producer controller asks while the worker's flow control window has room, so a slow worker, whose window fills up, gets fewer jobs, and the workers together set the pace.
+
+The workers with demand may all leave between the `RequestNext` and the job. The job is then buffered, and sent when a worker has demand again. Up to `buffer_size` jobs are buffered, and one more fails the work-pulling controller with `ValueError`.
+
+`GetWorkerStats(reply_to)` is answered with `WorkerStats(number_of_workers)`, the workers registered at the moment.
+
+### Ask from the producer
+
+A job sent as `MessageWithConfirmation(message, reply_to)` to the `RequestNext`'s `ask_next_to` is replied with `Done` once the worker has confirmed it, or, with a durable queue, once the job is stored. An actor asks with `ctx.ask(request.ask_next_to, lambda reply_to: WorkPullingProducerController.MessageWithConfirmation(job, reply_to), adapt, timeout)`, as with a producer controller. The reply does not replace the `RequestNext`.
+
+### When a worker leaves
+
+A worker leaves when its consumer controller stops, or when its node leaves the cluster or is downed and removed, since the receptionist drops its registration then. The work-pulling controller stops that worker's producer controller and sends the jobs the worker had not confirmed to the other workers, in any order. The old worker may have processed some of them before it left, so they may be processed twice. A worker on an unreachable node stays registered, and keeps its unconfirmed jobs, until its node is downed and removed.
+
+### Work pulling delivery semantics
+
+As long as neither the producer nor a worker crashes or leaves, each job reaches one worker, without loss or duplicates. The unconfirmed jobs are in the work-pulling controller's memory, so they are lost if its process crashes, unless it has a durable queue. A worker that leaves has its unconfirmed jobs sent to the others, and some may have been processed already: at least once.
+
+### The durable queue with work pulling
+
+`WorkPullingProducerController.apply(producer_id, worker_service_key, durable_queue_behavior)` takes the same durable queue as a producer controller, spawned as its child `durable`. The queue is the work-pulling controller's, not the workers': it stores each job before it is sent, with its worker's confirmation qualifier, the name of the worker's producer controller, and each confirmation with the same qualifier. So the queue holds one confirmed number for each worker. Started again on the same queue, the work-pulling controller sends the unconfirmed jobs again, to whichever workers have demand. Some may have been processed already, when the crash came before their confirmation was stored: at least once. The entries of workers that are gone are removed after `cleanup_unused_after`, as [above](#a-durable-queue-on-a-store).
+
+The image work manager with a durable queue in SQLite, as Pekko's example has it:
+
+```python
+from image_converter import SERVICE_KEY, ConversionJob
+from ohra import (
+    Behavior,
+    DurableProducerQueue,
+    DurableStateProducerQueue,
+    SqliteStore,
+    WorkPullingProducerController,
+)
+
+store = SqliteStore[DurableProducerQueue.State[ConversionJob]]("work.db")
+producer_controller: Behavior[WorkPullingProducerController.Command[ConversionJob]] = (
+    WorkPullingProducerController.apply(
+        "workManager", SERVICE_KEY, DurableStateProducerQueue.apply("ImageWorkManager", store)
+    )
+)
+```
+
+A job that is handed over from a worker that left is stored again, with its new worker's qualifier, and then confirmed under its old one. [`tests/delivery/test_work_pulling_with_durable_state_producer_queue.py`](../../tests/delivery/test_work_pulling_with_durable_state_producer_queue.py) stops the work-pulling controller, and its workers, and starts them again on one queue.
+
+### Work pulling across nodes
+
+The jobs cross nodes inside each worker's `SequencedMessage`, so their type must be `@remotable` ([chapter 4](04-remoting.md)). [`tests/delivery/test_work_pulling_cluster.py`](../../tests/delivery/test_work_pulling_cluster.py) runs the work-pulling controller on one node and a worker on another, and makes that node leave, so that its unconfirmed jobs go to a worker on the first node.
+
+### Work pulling settings
+
+`WorkPullingProducerController.Settings`, with Pekko's defaults:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `buffer_size` | `1000` | jobs buffered while no worker has demand; one more fails the work-pulling controller |
+| `internal_ask_timeout` | `60.0` | seconds a job sent to a worker may wait for its confirmation before the timeout is logged; the job stays unconfirmed and is resent if the worker leaves |
+| `producer_controller_settings` | `ProducerController.Settings()` | the settings of each worker's producer controller, and of the durable queue's timeouts and retries |
+
+```python
+from ohra import WorkPullingProducerController
+
+settings = WorkPullingProducerController.Settings(buffer_size=100, internal_ask_timeout=10.0)
+```
 
 ---
 

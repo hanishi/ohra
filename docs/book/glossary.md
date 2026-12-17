@@ -58,6 +58,7 @@ Each term in plain words, with the chapter that introduces it. [Appendix A](appe
 - **Tell.** Sending a message without waiting for anything back. [Chapter 1](01-actors.md#the-idea)
 - **Test probe.** A stand-in actor in a test: pass its ref where the actor under test sends messages, then await what arrives. [Chapter 12](12-testing.md#the-idea)
 - **Timer.** A message an actor schedules for itself, once or repeatedly. [Chapter 1](01-actors.md#timers-and-stash)
+- **Work pulling.** Handing jobs to a changing pool of workers, each of which asks for more when it has room, so the workers set the pace. Each job goes to one worker, and a worker that leaves has its unconfirmed jobs sent to the others. [Chapter 15](15-reliable-delivery.md#work-pulling)
 - **Unreachable.** A node that has stopped answering heartbeats. It is suspected, not yet removed. [Chapter 5](05-cluster.md#the-idea)
 
 ---

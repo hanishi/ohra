@@ -50,6 +50,7 @@ Each term in plain words, with the chapter that introduces it. [Appendix A](appe
 - **Seed node.** A node that a new node contacts to join the cluster. [Chapter 5](05-cluster.md#a-first-example)
 - **Shard.** A group of entity ids, chosen by a hash, that lives on one node and moves as a unit. [Chapter 7](07-sharding.md#the-idea)
 - **Sharding.** Spreading entities over the nodes and reaching each one by id, wherever it lives. [Chapter 7](07-sharding.md#the-idea)
+- **Sharding producer and consumer controllers.** Reliable delivery to sharded entities: the sharding producer controller keeps one producer controller per entity, and each entity is a sharding consumer controller, which keeps one consumer controller per producer. [Chapter 15](15-reliable-delivery.md#sharding)
 - **Split-brain resolver.** The part of the cluster that decides when an unreachable node is gone, and removes it, so that a network split cannot leave two clusters. [Chapter 5](05-cluster.md#split-brain-resolver)
 - **Stash.** A buffer where an actor keeps messages it is not ready for, to handle them later. [Chapter 1](01-actors.md#timers-and-stash)
 - **Store.** Where persisted state is kept: `SqliteStore`, `PostgresStore` or `InMemoryStore`. [Chapter 3](03-persistence.md#the-idea)

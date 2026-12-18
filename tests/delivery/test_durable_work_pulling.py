@@ -5,8 +5,10 @@ with the receptionist, and ManualTime keeps the child producer controllers' rese
 from firing. As Pekko's ``assertState``, the stored state is compared without its confirmation
 qualifiers, which are the child producer controllers' random names; Pekko's compares the
 unconfirmed messages with themselves, so the expected unconfirmed messages here are the ones
-actually stored. The last two tests cover a worker that leaves while a job is being stored for it,
-where ohra asks the producer again for a job from the producer and Pekko does not."""
+actually stored. Two tests cover a worker that leaves while a job is being stored for it, where
+ohra asks the producer again for a job from the producer and Pekko does not. The last one, ohra's
+own, has a store time out while a later one completes: ohra stores one job at a time, where
+Pekko's controller fails because the queue never acknowledges the retry."""
 
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ from ohra import (
     ConsumerController,
     Done,
     DurableProducerQueue,
+    ProducerController,
     Receptionist,
     Register,
     ServiceKey,
@@ -395,5 +398,49 @@ async def test_a_resent_job_whose_worker_left_before_storage_does_not_ask_the_pr
         await time.expect_no_message_for(0.1, producer)
 
         worker3.stop()
+        await await_workers_registered(testkit, controller, 0)
+        await testkit.stop(controller)
+
+
+async def test_a_store_that_times_out_while_another_completes_keeps_the_controller() -> None:
+    async with kit() as (testkit, time):
+        initial: State[support.Job] = State(
+            current_seq_nr=3,
+            highest_confirmed_seq_nr=0,
+            confirmed_seq_nr={},
+            unconfirmed=(sent(1, "msg-1", False), sent(2, "msg-2", False)),
+        )
+        # msg-1 is stored again as seqNr 3, but the reply is lost
+        durable: Behavior[DurableQueueCommand] = support.losing_first_store_reply(
+            support.test_durable_producer_queue(0.0, [initial]), 3
+        )
+        behavior: Behavior[Command] = WorkPullingProducerController.apply(
+            PRODUCER_ID,
+            WORKER_SERVICE_KEY,
+            durable,
+            WorkPullingProducerController.Settings(
+                producer_controller_settings=ProducerController.Settings(
+                    durable_queue_request_timeout=0.5
+                )
+            ),
+        )
+        controller = testkit.spawn(behavior)
+        producer: TestProbe[RequestNext] = testkit.create_test_probe()
+        controller.tell(WorkPullingProducerController.Start(producer.ref))
+
+        worker1 = register_worker(testkit)
+        await await_workers_registered(testkit, controller, 1)
+        # msg-2 to a second worker while msg-1 is being stored
+        worker2 = register_worker(testkit)
+        await await_workers_registered(testkit, controller, 2)
+
+        await time.time_passes(0.5)  # the store of msg-1 times out and is retried
+        await expect_job(worker1, "msg-1")
+        await expect_job(worker2, "msg-2")
+
+        await time.time_passes(5.0)  # past every retry
+        await await_workers_registered(testkit, controller, 2)  # the controller lives
+        worker1.stop()
+        worker2.stop()
         await await_workers_registered(testkit, controller, 0)
         await testkit.stop(controller)

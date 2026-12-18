@@ -556,10 +556,20 @@ def _work_pulling_producer_controller_impl(
                 return None
             return random.choice(workers)
 
+        def select_worker_to_store() -> tuple[_OutKey, _OutState] | None:
+            # Unlike Apache Pekko, which stores while another store is in progress (a worker is
+            # preselected for each): a store that times out is then retried after a later one has
+            # completed, and the queue, which takes only its current or previous seqNr, never
+            # acknowledges it, so the controller fails. One store at a time; the message is
+            # stashed until the store in progress has completed.
+            if s.preselected_workers:
+                return None
+            return select_worker()
+
         def on_message_before_durable_queue(
             msg: Any, reply_to: ActorRef[Done] | None
         ) -> Behavior[_InternalCommand]:
-            selected = select_worker()
+            selected = select_worker_to_store()
             if selected is not None:
                 out_key, out = selected
                 store_message_sent(
@@ -591,7 +601,7 @@ def _work_pulling_producer_controller_impl(
                     )
                 )
             _check_stash_full(stash_buffer)
-            # no demand from any workers, or all already preselected
+            # no demand from any workers, or all already preselected, or a store in progress
             log.debug("Stash before storage, seqNr [%s]", s.current_seq_nr)
             # not stored yet, so don't treat it as stashed
             stash_buffer.stash(_Msg(msg, was_stashed=False, reply_to=reply_to))
@@ -600,7 +610,7 @@ def _work_pulling_producer_controller_impl(
         def on_resend_durable_msg(resend: _ResendDurableMsg) -> Behavior[_InternalCommand]:
             if durable_queue is None:
                 raise ValueError("Unexpected ResendDurableMsg when DurableQueue not defined.")
-            selected = select_worker()
+            selected = select_worker_to_store()
             if selected is not None:
                 out_key, out = selected
                 store_message_sent(
@@ -634,7 +644,7 @@ def _work_pulling_producer_controller_impl(
                     )
                 )
             _check_stash_full(stash_buffer)
-            # no demand from any workers, or all already preselected
+            # no demand from any workers, or all already preselected, or a store in progress
             log.debug(
                 "Stash before storage of resent durable message, seqNr [%s].", s.current_seq_nr
             )
@@ -663,13 +673,16 @@ def _work_pulling_producer_controller_impl(
             new_state = on_message(
                 m, was_stashed=was_hand_over, reply_to=None, total_seq_nr=seq_nr
             )
-            return active(
-                replace(
-                    new_state,
-                    reply_after_store={
-                        k: v for k, v in new_state.reply_after_store.items() if k != seq_nr
-                    },
-                    hand_over={k: v for k, v in new_state.hand_over.items() if k != seq_nr},
+            # Unlike Apache Pekko, the messages stashed while this store was in progress
+            return stash_buffer.unstash_all(
+                active(
+                    replace(
+                        new_state,
+                        reply_after_store={
+                            k: v for k, v in new_state.reply_after_store.items() if k != seq_nr
+                        },
+                        hand_over={k: v for k, v in new_state.hand_over.items() if k != seq_nr},
+                    )
                 )
             )
 

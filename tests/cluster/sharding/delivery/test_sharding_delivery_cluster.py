@@ -1,7 +1,7 @@
-"""Reliable delivery over sharding across two nodes, which no Apache Pekko spec covers. Node 2 has
-the role ``consumer`` and the entities are started with that role, so node 1 runs a proxy region
-and every entity is on node 2, while the producer and its sharding producer controller are on
-node 1."""
+"""Reliable delivery over sharding across two nodes, which no Apache Pekko spec covers. The
+producer and its sharding producer controller are on node 1. In ``two_nodes``, node 2 has the role
+``consumer`` and the entities are started with that role, so node 1 runs a proxy region and every
+entity is on node 2; the last test runs both nodes without roles, so node 1 hosts entities too."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from ohra.testkit import TestProbe
 
 from ....util import eventually, free_port
 from ...test_cluster import all_up
-from ...test_cluster_sharding import FAST_SHARDING, node
+from ...test_cluster_sharding import FAST_SHARDING, hosted, node
 from .support import Node
 from .test_reliable_delivery_sharding import logged, to_probe
 
@@ -193,7 +193,7 @@ async def test_a_job_that_cannot_be_serialized_restarts_the_region_and_holds_up_
         )
         await eventually(lambda: logged(caplog, restarted) == 1, 5.0)
 
-        # the other entities go on
+        # entities on other nodes go on
         (await producer.receive_message(5.0)).send_next_to.tell(
             ShardingEnvelope("entity-2", RemoteJob("msg-3"))
         )
@@ -208,5 +208,83 @@ async def test_a_job_that_cannot_be_serialized_restarts_the_region_and_holds_up_
         await eventually(lambda: logged(caplog, restarted) >= 2, 5.0)
         await deliveries.expect_no_message()
         await reply.expect_no_message()
+
+        await node1.stop(controller)
+
+
+async def test_a_job_that_cannot_be_serialized_restarts_the_entities_hosted_on_the_producers_node(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Today's behaviour, pinned: the region that fails on the unserializable job also hosts
+    shards, and its restart stops them, so a local entity that had nothing to do with the job
+    gets its unconfirmed message again. A region that caught the ``SerializationError`` would
+    keep the local entity running, and this test would then expect no redelivery."""
+    caplog.set_level(logging.DEBUG, logger="ohra.actor")
+    restarted = r"restarting after SerializationError\('LocalJob is not registered"
+    async with AsyncExitStack() as stack:
+        # no roles: both nodes host shards, each entity delivering to its own node's probe
+        port1, port2 = free_port(), free_port()
+        nodes = [
+            Node(
+                await stack.enter_async_context(
+                    node(port, [port1], acceptable_heartbeat_pause=3.0)
+                )
+            )
+            for port in (port1, port2)
+        ]
+        probes: list[TestProbe[Delivery]] = [n.create_test_probe() for n in nodes]
+
+        def entity(probe: TestProbe[Delivery]) -> Entity[SequencedMessage]:
+            return Entity(
+                TYPE_KEY, lambda _: ShardingConsumerController.apply(to_probe(probe))
+            ).with_settings(FAST_SHARDING)
+
+        regions = [ClusterSharding(n.system).init(entity(p)) for n, p in zip(nodes, probes)]
+        await eventually(lambda: all(all_up(n.system, 2) for n in nodes), timeout=10)
+        node1 = nodes[0]
+        controller = spawn_controller(node1, regions[0])
+        producer: TestProbe[RequestNext] = node1.create_test_probe()
+        controller.tell(ShardingProducerController.Start(producer.ref))
+
+        # a first message, confirmed, to entities until one is on each node
+        on_node: dict[int, str] = {}
+        for n in range(10):
+            entity_id = f"entity-{n}"
+            (await producer.receive_message(5.0)).send_next_to.tell(
+                ShardingEnvelope(entity_id, RemoteJob("first"))
+            )
+
+            async def placed(entity_id: str = entity_id) -> int:
+                for i, region in enumerate(regions):
+                    if entity_id in await hosted(region):
+                        return i
+                raise AssertionError(f"{entity_id} not started yet")
+
+            i = await producer.await_assert(placed, 5.0)
+            await receive_and_confirm(probes[i])
+            on_node.setdefault(i, entity_id)
+            if len(on_node) == 2:
+                break
+        local, remote = on_node[0], on_node[1]
+
+        # the local entity has a delivery it has not confirmed
+        (await producer.receive_message(5.0)).send_next_to.tell(
+            ShardingEnvelope(local, RemoteJob("unconfirmed"))
+        )
+        unconfirmed = await probes[0].receive_message(5.0)
+
+        # the job for the remote entity fails node 1's region, whose restart stops its shards
+        (await producer.receive_message(5.0)).send_next_to.tell(
+            ShardingEnvelope(remote, LocalJob("cannot cross"))
+        )
+        await eventually(lambda: logged(caplog, restarted) == 1, 5.0)
+
+        # the next message starts the local entity again, which gets the unconfirmed one first
+        (await producer.receive_message(5.0)).send_next_to.tell(
+            ShardingEnvelope(local, RemoteJob("next"))
+        )
+        again = await receive_and_confirm(probes[0])
+        assert (again.message, again.seq_nr) == (unconfirmed.message, unconfirmed.seq_nr)
+        assert (await receive_and_confirm(probes[0])).message == RemoteJob("next")
 
         await node1.stop(controller)

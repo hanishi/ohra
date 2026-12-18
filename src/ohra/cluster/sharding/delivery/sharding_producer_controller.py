@@ -3,8 +3,9 @@ ShardingProducerControllerImpl.scala.
 
 One producer sends messages to sharded entities, each a ``ShardingEnvelope`` naming the entity.
 The controller spawns one child ``ProducerController`` per entity, named by the quoted entity
-id, whose ``send`` wraps each ``SequencedMessage`` in a ``ShardingEnvelope`` to the region, so
-each entity is point-to-point reliable delivery. Demand is per entity: ``RequestNext`` names the
+id (``<id>!n`` while the entity's previous child is still stopping), whose ``send`` wraps each
+``SequencedMessage`` in a ``ShardingEnvelope`` to the region, so each entity is point-to-point
+reliable delivery. Demand is per entity: ``RequestNext`` names the
 entities with demand and how many messages are buffered for each of the others. A message to an
 entity without demand is buffered, up to ``buffer_size`` in total; past that the controller
 fails. An entity's producer controller that has been idle for ``cleanup_unused_after``, with

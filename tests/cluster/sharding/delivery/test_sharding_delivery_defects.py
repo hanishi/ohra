@@ -121,7 +121,9 @@ async def test_d2_any_entity_id_works_with_a_durable_queue(entity_id: str) -> No
         assert envelope.message.message == Job("msg-1")
 
 
-async def test_d3_first_messages_to_new_entities_count_against_the_buffer() -> None:
+async def test_d3_first_messages_to_new_entities_count_against_the_buffer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     # SPC:343-364 buffers the first message for a new entity without SPC:329's check
     async with ActorTestKit(manual_time=True) as testkit:
         region: Region = testkit.create_test_probe()
@@ -136,8 +138,9 @@ async def test_d3_first_messages_to_new_entities_count_against_the_buffer() -> N
         for n in range(1, 4):
             next1.send_next_to.tell(ShardingEnvelope(f"entity-{n}", Job(f"msg-{n}")))
 
-        # "Buffer is full, size [2]." as for an existing entity
+        # as for an existing entity
         await producer.expect_terminated(controller)
+        assert logged(caplog, r"Buffer is full, size \[2\]\.") > 0
 
 
 async def test_d4_a_restart_with_more_unconfirmed_than_the_buffer_delivers_them_all() -> None:
@@ -276,6 +279,56 @@ async def test_d7_a_recreated_producer_controller_is_not_lost_to_the_stopping_co
         entity.tell(seq_msg(2, "msg-3", new))
         delivery3 = await consumer.receive_message()
         assert delivery3.message == Job("msg-3")
+
+
+async def test_d7_messages_held_past_the_buffer_are_dropped_not_failing_the_entity(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # ohra's hold of D7 must not fail the entity when the new producer controller's messages
+    # (and its resends) outgrow the buffer while the old ConsumerController waits for its
+    # consumer: past the buffer they are dropped, as reliable delivery resends them
+    caplog.set_level(logging.DEBUG, logger="ohra.actor")
+    async with ActorTestKit() as testkit:
+        consumer: TestProbe[ConsumerController.Delivery[Job]] = testkit.create_test_probe()
+        entity = testkit.spawn(
+            ShardingConsumerController.apply(
+                to_probe(consumer), ShardingConsumerController.Settings(buffer_size=2)
+            ),
+            "entity-1",
+        )
+        producer_id = f"{PRODUCER_ID}-entity-1"
+        old: TestProbe[Any] = testkit.create_test_probe()
+        new: TestProbe[Any] = testkit.create_test_probe()
+
+        def seq_msg(n: int, payload: str, controller: TestProbe[Any]) -> SequencedMessage:
+            return ConsumerController.SequencedMessage(
+                producer_id, n, Job(payload), n == 1, True, controller.ref
+            )
+
+        entity.tell(seq_msg(1, "msg-1", old))
+        delivery1 = await consumer.receive_message()
+
+        old.stop()
+        terminated = r"ProducerController for producerId \[.*\] terminated\."
+        await eventually(lambda: logged(caplog, terminated) > 0)
+
+        # held until the old ConsumerController has stopped: a resend of the first, then one
+        # more than the buffer
+        for msg in (
+            seq_msg(1, "msg-2", new),
+            seq_msg(1, "msg-2", new),
+            seq_msg(2, "msg-3", new),
+            seq_msg(3, "msg-4", new),
+        ):
+            entity.tell(msg)
+        delivery1.confirm_to.tell(ConsumerController.CONFIRMED)
+
+        delivery2 = await consumer.receive_message()
+        assert delivery2.message == Job("msg-2")
+        delivery2.confirm_to.tell(ConsumerController.CONFIRMED)
+        delivery3 = await consumer.receive_message()
+        assert delivery3.message == Job("msg-3")
+        assert logged(caplog, r"discarding message because buffer is full") == 1
 
 
 async def test_d8_a_stale_request_next_from_a_cleaned_up_entity_is_not_credited() -> None:

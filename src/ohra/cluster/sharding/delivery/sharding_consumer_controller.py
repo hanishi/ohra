@@ -115,7 +115,8 @@ def _active(
     # Unlike Apache Pekko: the stash and the producerIds whose ConsumerController was told
     # DeliverThenStop. Pekko still sends such a producerId's messages to that ConsumerController,
     # so those of a producer controller recreated under the producerId are lost when it stops.
-    # Here they wait until it has stopped, then start a new one.
+    # Here they wait until it has stopped, then start a new one; a resend of one already held,
+    # or one past buffer_size, is dropped, as reliable delivery resends it.
     stash_buffer: StashBuffer[_Command],
     stopping: frozenset[str],
 ) -> Behavior[_Command]:
@@ -126,7 +127,27 @@ def _active(
             case ConsumerController.SequencedMessage() as seq_msg if (
                 seq_msg.producer_id in stopping
             ):
-                stash_buffer.stash(seq_msg)
+                held: list[_Command] = []
+                stash_buffer.foreach(held.append)
+                if any(  # a resend: from the same producer controller, with the same seqNr
+                    isinstance(m, ConsumerController.SequencedMessage)
+                    and m.producer_controller == seq_msg.producer_controller
+                    and m.seq_nr == seq_msg.seq_nr
+                    for m in held
+                ):
+                    ctx.log.debug(
+                        "Received duplicate SequencedMessage seqNr [%s] while held.",
+                        seq_msg.seq_nr,
+                    )
+                elif stash_buffer.is_full:
+                    # as the ConsumerController's full stash: it is resent
+                    ctx.log.debug(
+                        "Received SequencedMessage seqNr [%s], discarding message because "
+                        "buffer is full.",
+                        seq_msg.seq_nr,
+                    )
+                else:
+                    stash_buffer.stash(seq_msg)
                 return Behaviors.same
             case ConsumerController.SequencedMessage() as seq_msg:
 

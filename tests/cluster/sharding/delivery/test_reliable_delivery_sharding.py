@@ -464,6 +464,9 @@ async def test_cleans_up_an_unused_producer_controller(caplog: pytest.LogCapture
             ShardingEnvelope("entity-1", Job("msg-2"))
         )
         delivery2 = await consumer_probe.receive_message()
+        # entity-1's idle clock starts at this confirmation, so count its cleanups from here
+        cleaned_up = r"Cleanup unused \[p-1-entity-1\]"
+        cleaned_up_before = logged(caplog, cleaned_up)
         assert delivery2.message == Job("msg-2")
         delivery2.confirm_to.tell(ConsumerController.CONFIRMED)
 
@@ -477,8 +480,6 @@ async def test_cleans_up_an_unused_producer_controller(caplog: pytest.LogCapture
         next4 = await producer_probe.receive_message()
         assert next4.entities_with_demand == {"entity-1", "entity-2"}
 
-        cleaned_up = r"Cleanup unused \[p-1-entity-1\]"
-        cleaned_up_before = logged(caplog, cleaned_up)
         await eventually(lambda: logged(caplog, cleaned_up) > cleaned_up_before, 3.0)
 
         next4.send_next_to.tell(ShardingEnvelope("entity-2", Job("msg-4")))

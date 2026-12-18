@@ -5,7 +5,7 @@ a module (``from . import support``), so pytest never collects its ``Test*`` nam
 from __future__ import annotations
 
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final
 
 from ohra import (
@@ -18,6 +18,7 @@ from ohra import (
     ShardingProducerController,
     TimerScheduler,
 )
+from ohra.testkit import TestKitSettings, TestProbe
 
 from ....delivery.support import Job
 from ....util import eventually, free_port
@@ -25,12 +26,32 @@ from ...test_cluster import all_up
 from ...test_cluster_sharding import node
 
 
-async def single_node(stack: AsyncExitStack) -> ActorSystem[Any]:
+@dataclass
+class Node:
+    """What the spec uses of Pekko's ``ScalaTestWithActorTestKit``, on a cluster node."""
+
+    system: ActorSystem[Any]
+    settings: TestKitSettings = field(default_factory=TestKitSettings)
+
+    def spawn[T](self, behavior: Behavior[T], name: str | None = None) -> ActorRef[T]:
+        root = self.system._root  # pyright: ignore[reportPrivateUsage]
+        return root.spawn_child(behavior, name, None).ref
+
+    def create_test_probe[M](self) -> TestProbe[M]:  # pyright: ignore[reportInvalidTypeVarUse]
+        return TestProbe[M](self)
+
+    async def stop(self, ref: ActorRef[Any]) -> None:
+        """Stop an actor ``spawn`` started and wait until it has stopped."""
+        self.system._root.stop_child(ref)  # pyright: ignore[reportPrivateUsage]
+        await TestProbe[Any](self).expect_terminated(ref)
+
+
+async def single_node(stack: AsyncExitStack) -> Node:
     """Pekko's "join cluster": a node that joins itself, up once the block returns."""
     port = free_port()
     system = await stack.enter_async_context(node(port, [port]))
     await eventually(lambda: all_up(system, 1), timeout=5)
-    return system
+    return Node(system)
 
 
 @dataclass(frozen=True, slots=True)

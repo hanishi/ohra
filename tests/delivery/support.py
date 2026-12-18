@@ -145,6 +145,41 @@ def test_durable_producer_queue[A](
     )
 
 
+def losing_first_store_reply[A](
+    queue: Behavior[DurableProducerQueue.Command[A]], seq_nr: int
+) -> Behavior[DurableProducerQueue.Command[A]]:
+    """ohra's own: ``queue`` stores ``seq_nr`` but its first ``StoreMessageSentAck`` is lost, as
+    when the reply comes after the request timeout."""
+
+    @Behaviors.setup
+    def setup(
+        ctx: ActorContext[DurableProducerQueue.Command[A]],
+    ) -> Behavior[DurableProducerQueue.Command[A]]:
+        inner = ctx.spawn(queue, "queue")
+        lost: ActorRef[Any] = ctx.spawn(Behaviors.ignore, "lost")
+
+        def forwarding(lost_once: bool) -> Behavior[DurableProducerQueue.Command[A]]:
+            @Behaviors.receive_message
+            def on_message(
+                cmd: DurableProducerQueue.Command[A],
+            ) -> Behavior[DurableProducerQueue.Command[A]]:
+                match cmd:
+                    case DurableProducerQueue.StoreMessageSent(sent) if (
+                        sent.seq_nr == seq_nr and not lost_once
+                    ):
+                        inner.tell(DurableProducerQueue.StoreMessageSent(sent, lost))
+                        return forwarding(True)
+                    case _:
+                        inner.tell(cmd)
+                        return Behaviors.same
+
+            return on_message
+
+        return forwarding(False)
+
+    return setup
+
+
 _TRACE = 5  # Pekko's trace level, below DEBUG
 
 

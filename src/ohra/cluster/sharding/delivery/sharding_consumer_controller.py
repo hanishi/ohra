@@ -5,8 +5,8 @@ The behavior of a sharded entity that consumes from ``ShardingProducerController
 the consumer as its child ``consumer``, which sends it ``ConsumerController.Start``; until then
 the messages that arrive are stashed, up to ``buffer_size``. Then it spawns one
 ``ConsumerController`` per producer id, each delivering to the consumer. When a producer's
-controller terminates, its consumer controller delivers what it has and stops; when the consumer
-terminates, so does the entity."""
+controller terminates, its consumer controller delivers what it has and stops, and messages for
+that producer id wait until it has stopped; when the consumer terminates, so does the entity."""
 
 from __future__ import annotations
 
@@ -84,7 +84,9 @@ def _wait_for_start(
                     _enforce_local_consumer(deliver_to)
                     ctx.unwatch(consumer)
                     ctx.watch(deliver_to)
-                    return stash_buffer.unstash_all(_active(ctx, deliver_to, settings, {}, {}))
+                    return stash_buffer.unstash_all(
+                        _active(ctx, deliver_to, settings, {}, {}, stash_buffer, frozenset())
+                    )
                 case other:
                     stash_buffer.stash(other)
                     return Behaviors.same
@@ -110,11 +112,22 @@ def _active(
     producer_controllers: Mapping[ActorRef[Any], str],
     # producerId -> ConsumerController
     consumer_controllers: Mapping[str, ActorRef[_Command]],
+    # Unlike Apache Pekko: the stash and the producerIds whose ConsumerController was told
+    # DeliverThenStop. Pekko still sends such a producerId's messages to that ConsumerController,
+    # so those of a producer controller recreated under the producerId are lost when it stops.
+    # Here they wait until it has stopped, then start a new one.
+    stash_buffer: StashBuffer[_Command],
+    stopping: frozenset[str],
 ) -> Behavior[_Command]:
     """Pekko's ``ShardingConsumerControllerImpl.active``."""
 
     def on_message(ctx: ActorContext[_Command], msg: _Command) -> Behavior[_Command]:
         match msg:
+            case ConsumerController.SequencedMessage() as seq_msg if (
+                seq_msg.producer_id in stopping
+            ):
+                stash_buffer.stash(seq_msg)
+                return Behaviors.same
             case ConsumerController.SequencedMessage() as seq_msg:
 
                 def updated_producer_controllers() -> Mapping[ActorRef[Any], str]:
@@ -135,6 +148,8 @@ def _active(
                         settings,
                         updated_producer_controllers(),
                         consumer_controllers,
+                        stash_buffer,
+                        stopping,
                     )
                 ctx.log.debug(
                     "Starting ConsumerController for producerId [%s].", seq_msg.producer_id
@@ -152,6 +167,8 @@ def _active(
                     settings,
                     updated_producer_controllers(),
                     {**consumer_controllers, seq_msg.producer_id: cc},
+                    stash_buffer,
+                    stopping,
                 )
             case _:  # receiveMessagePartial
                 return Behaviors.unhandled
@@ -169,10 +186,18 @@ def _active(
                     )
                     new_controllers = {p: i for p, i in producer_controllers.items() if p != ref}
                     cc = consumer_controllers.get(producer_id)
+                    new_stopping = stopping
                     if cc is not None:
                         cc.tell(ConsumerController.DeliverThenStop())
+                        new_stopping = stopping | {producer_id}
                     return _active(
-                        ctx, deliver_to, settings, new_controllers, consumer_controllers
+                        ctx,
+                        deliver_to,
+                        settings,
+                        new_controllers,
+                        consumer_controllers,
+                        stash_buffer,
+                        new_stopping,
                     )
                 for producer_id, cc in consumer_controllers.items():
                     if ref == cc:
@@ -182,8 +207,17 @@ def _active(
                         new_consumers = {
                             i: c for i, c in consumer_controllers.items() if i != producer_id
                         }
-                        return _active(
-                            ctx, deliver_to, settings, producer_controllers, new_consumers
+                        # the producerId's messages that waited for it to stop
+                        return stash_buffer.unstash_all(
+                            _active(
+                                ctx,
+                                deliver_to,
+                                settings,
+                                producer_controllers,
+                                new_consumers,
+                                stash_buffer,
+                                stopping - {producer_id},
+                            )
                         )
                 ctx.log.debug("Unknown %s terminated.", ref)
                 return Behaviors.same

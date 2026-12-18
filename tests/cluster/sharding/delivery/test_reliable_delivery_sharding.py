@@ -390,8 +390,10 @@ async def test_delivers_unconfirmed_if_the_sharding_consumer_controller_is_termi
         assert delivery3.message == Job("msg-3")
         # msg-3 not Confirmed
 
-        async def expect_msg_3_or_4(probe: TestProbe[ConsumerController.Delivery[Job]]) -> None:
-            delivery3_or_4 = await probe.receive_message()
+        async def expect_msg_3_or_4(
+            probe: TestProbe[ConsumerController.Delivery[Job]], max: float | None = None
+        ) -> None:
+            delivery3_or_4 = await probe.receive_message(max)
             match delivery3_or_4.message:
                 case Job("msg-3"):
                     # It is possible the ProducerController re-sends msg-3 again before it has
@@ -412,7 +414,9 @@ async def test_delivers_unconfirmed_if_the_sharding_consumer_controller_is_termi
 
         async def no_entities() -> None:
             region.tell(GetShardRegionState(state_probe.ref))
-            assert (await state_probe.receive_message()).entity_ids == frozenset()
+            state = await state_probe.receive_message()
+            assert not state.failed  # every shard answered
+            assert state.entity_ids == frozenset()
 
         await state_probe.await_assert(no_entities)
 
@@ -423,9 +427,9 @@ async def test_delivers_unconfirmed_if_the_sharding_consumer_controller_is_termi
         delivery3b.confirm_to.tell(ConsumerController.CONFIRMED)
         await expect_msg_3_or_4(consumer_probes[1])
 
-        # redeliver also when no more messages are sent
+        # redeliver also when no more messages are sent, after the idle timeout
         consumer_probes[1].stop()
-        await expect_msg_3_or_4(consumer_probes[2])
+        await expect_msg_3_or_4(consumer_probes[2], 5.0)
 
         consumer_probes[2].stop()
         await kit.stop(sharding_producer_controller)
@@ -473,7 +477,9 @@ async def test_cleans_up_an_unused_producer_controller(caplog: pytest.LogCapture
         next4 = await producer_probe.receive_message()
         assert next4.entities_with_demand == {"entity-1", "entity-2"}
 
-        await eventually(lambda: logged(caplog, r"Cleanup unused \[p-1-entity-1\]") > 0, 3.0)
+        cleaned_up = r"Cleanup unused \[p-1-entity-1\]"
+        cleaned_up_before = logged(caplog, cleaned_up)
+        await eventually(lambda: logged(caplog, cleaned_up) > cleaned_up_before, 3.0)
 
         next4.send_next_to.tell(ShardingEnvelope("entity-2", Job("msg-4")))
         next5 = await producer_probe.receive_message()

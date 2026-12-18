@@ -2,14 +2,15 @@
 ShardingProducerControllerImpl.scala.
 
 One producer sends messages to sharded entities, each a ``ShardingEnvelope`` naming the entity.
-The controller spawns one child ``ProducerController`` per entity, named by the entity id, whose
-``send`` wraps each ``SequencedMessage`` in a ``ShardingEnvelope`` to the region, so each entity
-is point-to-point reliable delivery. Demand is per entity: ``RequestNext`` names the entities
-with demand and how many messages are buffered for each of the others. A message to an entity
-without demand is buffered, up to ``buffer_size`` in total; past that the controller fails. An
-entity's producer controller that has been idle for ``cleanup_unused_after``, with nothing
-unconfirmed or buffered, is stopped. With a durable queue, each message is stored before it is
-sent, and the unconfirmed messages are loaded from the queue at start and sent again first."""
+The controller spawns one child ``ProducerController`` per entity, named by the quoted entity
+id, whose ``send`` wraps each ``SequencedMessage`` in a ``ShardingEnvelope`` to the region, so
+each entity is point-to-point reliable delivery. Demand is per entity: ``RequestNext`` names the
+entities with demand and how many messages are buffered for each of the others. A message to an
+entity without demand is buffered, up to ``buffer_size`` in total; past that the controller
+fails. An entity's producer controller that has been idle for ``cleanup_unused_after``, with
+nothing unconfirmed or buffered, is stopped. With a durable queue, each message is stored before
+it is sent, one store at a time, and the unconfirmed messages are loaded from the queue at start
+and sent again first."""
 
 from __future__ import annotations
 
@@ -91,7 +92,7 @@ class ShardingProducerController:
     ) -> Behavior[ShardingProducerController.Command[A]]:
         """The sharding producer controller; ``A`` comes from the annotation the behavior is
         assigned to. With ``durable_queue_behavior`` it spawns the durable queue as its child
-        ``durable``."""
+        ``durable!``."""
         behavior = _sharding_producer_controller(
             producer_id,
             region,
@@ -102,6 +103,20 @@ class ShardingProducerController:
 
 
 _TRACE = 5  # Pekko's trace level, below DEBUG
+
+# Unlike Apache Pekko's "durable": quoting never yields a "!", so no entity's child takes the name
+_DURABLE_QUEUE_NAME: Final = "durable!"
+
+
+def _free_child_name(ctx: ActorContext[Any], name: str) -> str:
+    """``name``, or while a child that is stopping still holds it, ``name!n`` with the lowest
+    free ``n``; quoting never yields a "!", so no other entity's child takes it."""
+    free, n = name, 0
+    while ctx.child(free) is not None:
+        n += 1
+        free = f"{name}!{n}"
+    return free
+
 
 _enforce_local_producer = producer_controller_module._enforce_local_producer  # pyright: ignore[reportPrivateUsage]
 _now_millis = producer_controller_module._now_millis  # pyright: ignore[reportPrivateUsage]
@@ -234,6 +249,11 @@ class _State:
     out: Mapping[_OutKey, _OutState]
     # replyAfterStore is used when durableQueue is enabled, otherwise they are tracked in OutState
     reply_after_store: Mapping[_TotalSeqNr, ActorRef[Done]]
+    # Unlike Apache Pekko, which stores each message as it comes: the messages to store in seqNr
+    # order, the first being stored. Pekko's stores run side by side, so one that times out and
+    # is retried completes after a later one, whose message is then sent first, and the queue,
+    # which takes only its current or previous seqNr, never acknowledges the retry.
+    storing: tuple[DurableProducerQueue.MessageSent[Any], ...] = ()
 
     @property
     def buffer_size(self) -> int:
@@ -326,7 +346,9 @@ def _waiting_for_start(
                 )
                 return new_stash_buffer.unstash_all(active(_State(s.current_seq_nr, p, {}, {})))
 
-            return Behaviors.with_stash(settings.buffer_size, with_new_stash)
+            # Unlike Apache Pekko's buffer_size, which every start overflows when more messages
+            # than that were unconfirmed
+            return Behaviors.with_stash(settings.buffer_size + len(s.unconfirmed), with_new_stash)
 
         return Behaviors.with_timers(with_timers)
 
@@ -397,7 +419,7 @@ def _ask_load_state_spawning(
     """Pekko's first ``askLoadState``: spawn and watch the durable queue, then ask it."""
     if durable_queue_behavior is None:
         return None
-    ref = ctx.spawn(durable_queue_behavior, "durable")
+    ref = ctx.spawn(durable_queue_behavior, _DURABLE_QUEUE_NAME)
     ctx.watch_with(ref, _DURABLE_QUEUE_TERMINATED)
     _ask_load_state(ctx, ref, settings, attempt=1)
     return ref
@@ -455,15 +477,24 @@ def _sharding_producer_controller_impl(
         return round((now - out_state.used_time) * 1000)
 
     def active(s: _State) -> Behavior[_InternalCommand]:
+        # Pekko's onMessage, given the state to update rather than only its newReplyAfterStore,
+        # as the stores change too
         def on_message(
             entity_id: str,
             msg: Any,
             reply_to: ActorRef[Done] | None,
             total_seq_nr: _TotalSeqNr,
-            new_reply_after_store: Mapping[_TotalSeqNr, ActorRef[Done]],
+            state: _State,
+            loaded: bool = False,
         ) -> Behavior[_InternalCommand]:
+            # Unlike Apache Pekko, whose buffer limit also fails the messages loaded from the
+            # durable queue, so a restart with more unconfirmed than buffer_size fails every time
+            def check_buffer_full() -> None:
+                if not loaded and state.buffer_size >= settings.buffer_size:
+                    raise ValueError(f"Buffer is full, size [{settings.buffer_size}].")
+
             out_key = f"{producer_id}-{entity_id}"
-            out = s.out.get(out_key)
+            out = state.out.get(out_key)
             if out is not None and out.next_to is not None:
                 # there is demand, send immediately
                 send(msg, out_key, out.seq_nr, out.next_to)
@@ -472,9 +503,9 @@ def _sharding_producer_controller_impl(
                     _Unconfirmed(total_seq_nr, out.seq_nr, reply_to),
                 )
                 new_state = replace(
-                    s,
+                    state,
                     out={
-                        **s.out,
+                        **state.out,
                         out_key: replace(
                             out,
                             seq_nr=out.seq_nr + 1,
@@ -483,12 +514,10 @@ def _sharding_producer_controller_impl(
                             used_time=now(),
                         ),
                     },
-                    reply_after_store=new_reply_after_store,
                 )
             elif out is not None:
                 # no demand, buffer
-                if s.buffer_size >= settings.buffer_size:
-                    raise ValueError(f"Buffer is full, size [{settings.buffer_size}].")
+                check_buffer_full()
                 log.debug(
                     "Buffering message to entityId [%s], buffer size for entity [%s]",
                     entity_id,
@@ -496,14 +525,14 @@ def _sharding_producer_controller_impl(
                 )
                 new_buffered = (*out.buffered, _Buffered(total_seq_nr, msg, reply_to))
                 new_s = replace(
-                    s,
-                    out={**s.out, out_key: replace(out, buffered=new_buffered)},
-                    reply_after_store=new_reply_after_store,
+                    state, out={**state.out, out_key: replace(out, buffered=new_buffered)}
                 )
                 # send an updated RequestNext to indicate buffer usage
-                s.producer.tell(create_request_next(new_s))
+                state.producer.tell(create_request_next(new_s))
                 new_state = new_s
             else:
+                # Unlike Apache Pekko, which buffers a new entity's first message without the check
+                check_buffer_full()
                 log.debug("Creating ProducerController for entity [%s]", entity_id)
 
                 def send_to_region(seq_msg: ConsumerController.SequencedMessage[Any]) -> None:
@@ -514,12 +543,14 @@ def _sharding_producer_controller_impl(
                         out_key, None, producer_controller_settings, send_to_region
                     )
                 )
-                p = ctx.spawn(behavior, _child_name(entity_id))
+                # Unlike Apache Pekko, whose spawn fails while the entity's previous child, cleaned
+                # up just before, is still stopping: that child keeps its name until it has stopped
+                p = ctx.spawn(behavior, _free_child_name(ctx, _child_name(entity_id)))
                 p.tell(ProducerController.Start(request_next_adapter))
                 new_state = replace(
-                    s,
+                    state,
                     out={
-                        **s.out,
+                        **state.out,
                         out_key: _OutState(
                             entity_id,
                             p,
@@ -530,7 +561,6 @@ def _sharding_producer_controller_impl(
                             now(),
                         ),
                     },
-                    reply_after_store=new_reply_after_store,
                 )
 
             return active(new_state)
@@ -564,8 +594,18 @@ def _sharding_producer_controller_impl(
                 log.info("Confirmation reply to [%s] after storage", seq_nr)
                 reply_to.tell(DONE)
             new_reply_after_store = {k: v for k, v in s.reply_after_store.items() if k != seq_nr}
+            # the next store, once this one has completed
+            new_storing = s.storing[1:]
+            if new_storing:
+                store_message_sent(new_storing[0], attempt=1)
 
-            return on_message(entity_id, msg, None, seq_nr, new_reply_after_store)
+            return on_message(
+                entity_id,
+                msg,
+                None,
+                seq_nr,
+                replace(s, reply_after_store=new_reply_after_store, storing=new_storing),
+            )
 
         def receive_ack(ack: _Ack) -> Behavior[_InternalCommand]:
             out_state = s.out.get(ack.out_key)
@@ -601,7 +641,10 @@ def _sharding_producer_controller_impl(
             next = w.next
             out_key = next.producer_id
             out = s.out.get(out_key)
-            if out is None:
+            # Unlike Apache Pekko, a RequestNext from a child that was cleaned up is unknown too,
+            # even when the entity has a new child under the same producerId: Pekko credits it to
+            # the new child and asks the stopped one for the message
+            if out is None or next.ask_next_to != out.producer_controller:
                 # if ProducerController was stopped and there was a RequestNext in flight, but
                 # will not happen in practise
                 log.warning("Received RequestNext for unknown [%s]", out_key)
@@ -661,7 +704,9 @@ def _sharding_producer_controller_impl(
 
         def receive_resend_first_unconfirmed() -> Behavior[_InternalCommand]:
             t = now()
-            timeout_millis = settings.resend_first_unconfirmed_idle_timeout * 1000
+            timeout_millis = round(settings.resend_first_unconfirmed_idle_timeout * 1000)
+            ask_timeout_millis = round(entity_ask_timeout * 1000)
+            new_out = dict(s.out)
             for out_key, out_state in s.out.items():
                 idle_millis = idle_duration_millis(t, out_state)
                 if out_state.unconfirmed and idle_millis >= timeout_millis:
@@ -674,11 +719,23 @@ def _sharding_producer_controller_impl(
                     cast(ActorRef[Any], out_state.producer_controller).tell(
                         producer_controller_module.ResendFirstUnconfirmed()
                     )
-            return Behaviors.same
+                    # Unlike Apache Pekko: a confirmation whose ask timed out reaches this
+                    # controller only with the child's next RequestNext, which a child with demand
+                    # never sends, so the Done and the stored confirmation would wait for the next
+                    # message to the entity. Once idle that long, every ask has timed out, and a
+                    # Start makes the child send its RequestNext again, with the confirmed seqNr.
+                    if out_state.next_to is not None and idle_millis >= ask_timeout_millis:
+                        out_state.producer_controller.tell(
+                            ProducerController.Start(request_next_adapter)
+                        )
+                        new_out[out_key] = replace(out_state, next_to=None)
+            if new_out == s.out:
+                return Behaviors.same
+            return active(replace(s, out=new_out))
 
         def receive_cleanup_unused() -> Behavior[_InternalCommand]:
             t = now()
-            timeout_millis = settings.cleanup_unused_after * 1000
+            timeout_millis = round(settings.cleanup_unused_after * 1000)
             remove_out_keys: list[_OutKey] = []
             for out_key, out_state in s.out.items():
                 idle_millis = idle_duration_millis(t, out_state)
@@ -700,6 +757,14 @@ def _sharding_producer_controller_impl(
                 replace(s, out={k: v for k, v in s.out.items() if k not in remove_out_keys})
             )
 
+        def store(
+            message_sent: DurableProducerQueue.MessageSent[Any],
+        ) -> tuple[DurableProducerQueue.MessageSent[Any], ...]:
+            """Pekko's storeMessageSent, unless a store is in progress: then it waits its turn."""
+            if not s.storing:
+                store_message_sent(message_sent, attempt=1)
+            return (*s.storing, message_sent)
+
         @Behaviors.receive_message
         def receive(msg: _InternalCommand) -> Behavior[_InternalCommand]:
             match msg:
@@ -707,51 +772,44 @@ def _sharding_producer_controller_impl(
                     if durable_queue is None:
                         # currentSeqNr is only updated when durableQueue is enabled
                         return on_message(
-                            envelope.entity_id,
-                            envelope.message,
-                            None,
-                            s.current_seq_nr,
-                            s.reply_after_store,
+                            envelope.entity_id, envelope.message, None, s.current_seq_nr, s
                         )
                     if msg.is_already_stored:
                         # loaded from durable queue, currentSeqNr has already b
                         return on_message(
-                            envelope.entity_id,
-                            envelope.message,
-                            None,
-                            already_stored,
-                            s.reply_after_store,
+                            envelope.entity_id, envelope.message, None, already_stored, s, True
                         )
-                    store_message_sent(
-                        DurableProducerQueue.MessageSent(
-                            s.current_seq_nr,
-                            envelope.message,
-                            False,
-                            envelope.entity_id,
-                            _now_millis(),
-                        ),
-                        attempt=1,
+                    return active(
+                        replace(
+                            s,
+                            current_seq_nr=s.current_seq_nr + 1,
+                            storing=store(
+                                DurableProducerQueue.MessageSent(
+                                    s.current_seq_nr,
+                                    envelope.message,
+                                    False,
+                                    envelope.entity_id,
+                                    _now_millis(),
+                                )
+                            ),
+                        )
                     )
-                    return active(replace(s, current_seq_nr=s.current_seq_nr + 1))
                 case ShardingProducerController.MessageWithConfirmation(
                     entity_id, message, reply_to
                 ):
                     if durable_queue is None:
-                        return on_message(
-                            entity_id, message, reply_to, s.current_seq_nr, s.reply_after_store
-                        )
-                    store_message_sent(
-                        DurableProducerQueue.MessageSent(
-                            s.current_seq_nr, message, True, entity_id, _now_millis()
-                        ),
-                        attempt=1,
-                    )
+                        return on_message(entity_id, message, reply_to, s.current_seq_nr, s)
                     new_reply_after_store = {**s.reply_after_store, s.current_seq_nr: reply_to}
                     return active(
                         replace(
                             s,
                             current_seq_nr=s.current_seq_nr + 1,
                             reply_after_store=new_reply_after_store,
+                            storing=store(
+                                DurableProducerQueue.MessageSent(
+                                    s.current_seq_nr, message, True, entity_id, _now_millis()
+                                )
+                            ),
                         )
                     )
                 case _StoreMessageSentCompleted(sent):

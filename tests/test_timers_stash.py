@@ -702,6 +702,15 @@ async def test_a_resumed_failure_in_a_nested_unstash_still_replays_the_rest_of_t
         await probe.expect_message(1)  # "z", beyond both windows, is still stashed
 
 
+async def test_foreach_visits_each_message_in_order_and_leaves_them_stashed():
+    buffer: StashBuffer[int] = StashBuffer(5)
+    for i in range(3):
+        buffer.stash(i)
+    seen: list[int] = []
+    buffer.foreach(seen.append)
+    assert seen == [0, 1, 2] and buffer.size == 3
+
+
 async def test_clear_empties_the_buffer():
     buffer: StashBuffer[int] = StashBuffer(5)
     for i in range(3):

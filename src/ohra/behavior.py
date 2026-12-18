@@ -162,6 +162,11 @@ class StashBuffer[T]:
             raise StashOverflowError(f"stash buffer is full ({self._capacity})")
         self._messages.append(msg)
 
+    def foreach(self, f: Callable[[T], None]) -> None:
+        """Apply ``f`` to each stashed message, in order, leaving them stashed."""
+        for msg in self._messages:
+            f(msg)
+
     def unstash_all(self, behavior: Behavior[T]) -> Behavior[T]:
         """Process the stashed messages, in order, with ``behavior`` before any new message.
 

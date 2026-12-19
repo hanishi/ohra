@@ -12,6 +12,7 @@ from typing import Any, cast
 from ...behavior import Behavior, Behaviors
 from ...context import ActorContext
 from ...ref import ActorRef
+from ...remote.remoting import tell_or_drop
 from ...signals import PostStop, Signal
 from ...supervision import SupervisorStrategy
 from .message_extractor import HashCodeMessageExtractor
@@ -344,7 +345,8 @@ def region_behavior(
                 else:
                     ref.tell(envelope)
             else:
-                home.tell(envelope)
+                # a message that cannot be serialized is logged and dropped, as by Artery
+                tell_or_drop(log, ctx.system, home, envelope)
 
         def deliver_start_entity(msg: _StartEntity) -> None:
             """ShardRegion.scala 1266-1276. Pekko catches the MatchError of a classic shard id
@@ -411,7 +413,7 @@ def region_behavior(
                         msg,
                     )
                 else:
-                    receiver.tell(msg)
+                    tell_or_drop(log, ctx.system, receiver, msg)
             logged_full_buffer_warning = False
             retry_count = 0
 

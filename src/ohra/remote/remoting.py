@@ -255,6 +255,27 @@ def with_uid(path: str, uid: int) -> str:
     return path if uid == UNDEFINED_UID else f"{path}#{uid}"
 
 
+def tell_or_drop(
+    log: logging.Logger, system: ActorSystem[Any], recipient: ActorRef[Any], message: Any
+) -> None:
+    """Tell ``recipient`` ``message``. Pekko's tell never throws: a message that cannot be
+    serialized for a remote recipient is logged and dropped by Artery's Encoder (Codecs.scala),
+    naming the top-level message, where ohra's remote tell raises; the topic and the sharding
+    region call this to do the same and go on."""
+    try:
+        recipient.tell(message)
+    except OversizedPayloadError as e:  # as Artery's Encoder
+        name = type(message).__qualname__
+        reason = (
+            f"Discarding oversized payload sent to {recipient}: max allowed size {e.limit} "
+            f"bytes. Message type [{name}]."
+        )
+        log.error("Failed to serialize oversized message [%s].", name, exc_info=True)
+        system.dropped(message, reason, recipient)
+    except SerializationError:  # Artery logs and drops it
+        log.error("Failed to serialize message [%s].", type(message).__qualname__, exc_info=True)
+
+
 def resolve_local(system: ActorSystem[Any], path: str) -> ActorRef[Any]:
     """The local ref at path, walking the actor tree from the root; a ``#uid`` suffix must match
     the actor's uid (Pekko's ``getChild(name, uid)``). LookupError if there is none."""

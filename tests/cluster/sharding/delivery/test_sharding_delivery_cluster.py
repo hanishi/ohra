@@ -46,12 +46,14 @@ type Delivery = ConsumerController.Delivery[Any]
 type RequestNext = ShardingProducerController.RequestNext[Any]
 
 ROLE = "consumer"
-# a consumer controller that retries its Request every 2 s would resend an unserializable job
-# and restart the region again while a test still looks at the first restart
+# a consumer controller that retries its Request every 2 s would resend an unserializable job,
+# logged again, while a test still counts the logs
 NO_RETRY = ShardingConsumerController.Settings(
     consumer_controller_settings=ConsumerController.Settings(resend_interval_min=60.0)
 )
 TYPE_KEY = EntityTypeKey[SequencedMessage]("RemoteConsumer")
+FAILED = r"Failed to serialize message \[ShardingEnvelope\]\."
+RESTARTED = r"restarting after SerializationError"
 
 
 async def two_nodes(
@@ -173,11 +175,10 @@ class LocalJob:
     payload: str
 
 
-async def test_a_job_that_cannot_be_serialized_restarts_the_region_and_holds_up_its_entity(
+async def test_a_job_that_cannot_be_serialized_is_logged_and_dropped_and_holds_up_its_entity(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG, logger="ohra.actor")
-    restarted = r"restarting after SerializationError\('LocalJob is not registered"
     async with AsyncExitStack() as stack:
         node1, region, deliveries = await two_nodes(stack)
         controller = spawn_controller(node1, region)
@@ -189,15 +190,15 @@ async def test_a_job_that_cannot_be_serialized_restarts_the_region_and_holds_up_
         )
         assert (await receive_and_confirm(deliveries)).message == RemoteJob("msg-1")
 
-        # entity-1's producer controller tells the region on node 1, which fails at its tell to
-        # node 2 and is restarted
+        # entity-1's producer controller tells the region on node 1, which cannot send it to
+        # node 2: it logs and drops it, as Pekko's Artery does, and goes on
         reply: TestProbe[Done] = node1.create_test_probe()
         (await producer.receive_message(5.0)).ask_next_to.tell(
             ShardingProducerController.MessageWithConfirmation(
                 "entity-1", LocalJob("msg-2"), reply.ref
             )
         )
-        await eventually(lambda: logged(caplog, restarted) >= 1, 5.0)
+        await eventually(lambda: logged(caplog, FAILED) >= 1, 5.0)
 
         # entities on other nodes go on
         (await producer.receive_message(5.0)).send_next_to.tell(
@@ -207,26 +208,25 @@ async def test_a_job_that_cannot_be_serialized_restarts_the_region_and_holds_up_
         assert (delivery.producer_id, delivery.message) == ("p-1-entity-2", RemoteJob("msg-3"))
 
         # entity-1's consumer controller sees msg-4 after a gap and asks for msg-2 again, which
-        # fails the region again: msg-4 waits behind msg-2, and msg-2 is never confirmed
+        # is dropped again: msg-4 waits behind msg-2, and msg-2 is never confirmed
         (await producer.receive_message(5.0)).send_next_to.tell(
             ShardingEnvelope("entity-1", RemoteJob("msg-4"))
         )
-        await eventually(lambda: logged(caplog, restarted) >= 2, 5.0)
+        await eventually(lambda: logged(caplog, FAILED) >= 2, 5.0)
         await deliveries.expect_no_message()
         await reply.expect_no_message()
+        assert logged(caplog, RESTARTED) == 0
 
         await node1.stop(controller)
 
 
-async def test_a_job_that_cannot_be_serialized_restarts_the_entities_hosted_on_the_producers_node(
+async def test_a_job_that_cannot_be_serialized_leaves_the_entities_on_the_producers_node_running(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Today's behaviour, pinned: the region that fails on the unserializable job also hosts
-    shards, and its restart stops them, so a local entity that had nothing to do with the job
-    gets its unconfirmed message again. A region that caught the ``SerializationError`` would
-    keep the local entity running, and this test would then expect no redelivery."""
+    """The region that drops the unserializable job also hosts shards, which it leaves running:
+    a local entity that had nothing to do with the job is not given its unconfirmed message
+    again."""
     caplog.set_level(logging.DEBUG, logger="ohra.actor")
-    restarted = r"restarting after SerializationError\('LocalJob is not registered"
     async with AsyncExitStack() as stack:
         # no roles: both nodes host shards, each entity delivering to its own node's probe
         port1, port2 = free_port(), free_port()
@@ -279,18 +279,19 @@ async def test_a_job_that_cannot_be_serialized_restarts_the_entities_hosted_on_t
         )
         unconfirmed = await probes[0].receive_message(5.0)
 
-        # the job for the remote entity fails node 1's region, whose restart stops its shards
+        # the job for the remote entity is logged and dropped by node 1's region
         (await producer.receive_message(5.0)).send_next_to.tell(
             ShardingEnvelope(remote, LocalJob("cannot cross"))
         )
-        await eventually(lambda: logged(caplog, restarted) >= 1, 5.0)
+        await eventually(lambda: logged(caplog, FAILED) >= 1, 5.0)
 
-        # the next message starts the local entity again, which gets the unconfirmed one first
+        # the local entity was not restarted: confirming its delivery lets the next one through
         (await producer.receive_message(5.0)).send_next_to.tell(
             ShardingEnvelope(local, RemoteJob("next"))
         )
-        again = await receive_and_confirm(probes[0])
-        assert (again.message, again.seq_nr) == (unconfirmed.message, unconfirmed.seq_nr)
-        assert (await receive_and_confirm(probes[0])).message == RemoteJob("next")
+        unconfirmed.confirm_to.tell(ConsumerController.CONFIRMED)
+        following = await receive_and_confirm(probes[0])
+        assert (following.message, following.seq_nr) == (RemoteJob("next"), unconfirmed.seq_nr + 1)
+        assert logged(caplog, RESTARTED) == 0
 
         await node1.stop(controller)

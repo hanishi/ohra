@@ -8,7 +8,6 @@ from __future__ import annotations
 import logging
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
-from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -53,7 +52,7 @@ type Msg = Count | Bad | Big
 
 KEY = EntityTypeKey[Msg]("SerializationCounter")
 ROLE = "host"
-RESTARTED = r"restarting after SerializationError"
+RESTARTED = r"restarting after"  # SerializationError or OversizedPayloadError
 FAILED = r"Failed to serialize message \[ShardingEnvelope\]\."
 
 
@@ -89,7 +88,7 @@ async def two_nodes(
         await stack.enter_async_context(node(port2, [port1], roles=roles)),
     ]
     settings = FAST_SHARDING.with_role(ROLE)
-    regions = [
+    regions: list[ActorRef[ShardingEnvelope[Msg]]] = [
         ClusterSharding(s).init(Entity(KEY, counter).with_settings(settings)) for s in systems
     ]
     await eventually(lambda: all(all_up(s, 2) for s in systems), timeout=10)

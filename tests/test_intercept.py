@@ -29,6 +29,7 @@ import asyncio
 import logging
 import traceback
 from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Any, cast
 
 import pytest
@@ -42,6 +43,7 @@ from ohra import (
     BehaviorSignalInterceptor,
     InMemoryStore,
     PostStop,
+    PreRestart,
     PreStartTarget,
     ReceiveTarget,
     Signal,
@@ -869,7 +871,10 @@ async def test_an_intercepted_persisted_actor_under_supervise_keeps_its_stash_wh
         last = Add(3, probe.ref)
         ref.tell(last)
         await probe.expect_message(5)
-        assert seen[-1:] == ([last] if intercepted else [])  # the interceptor is still there
+        # a restart's new interceptor sees the held Add(2) again; a resume's kept one does not
+        first, held = Add(1, probe.ref), Add(2, probe.ref)
+        again = [] if strategy == SupervisorStrategy.resume() else [PreRestart, held]
+        assert seen == ([first, held, *again, last] if intercepted else [])
     assert store.states["c"] == (5, 2)
 
 
@@ -974,6 +979,8 @@ async def test_not_grow_stack_when_nesting_the_same_interceptor_around_a_supervi
         @Behaviors.receive_message
         def on_message(_msg: str) -> Behavior[str]:
             if n == 20:
+                # counts frames of the cell's private _supervise: rename it, and this test
+                # must follow
                 names = [f.name for f in traceback.extract_stack()]
                 p.tell((names.count("around_receive"), names.count("_supervise")))
                 return Behaviors.stopped()
@@ -992,3 +999,66 @@ async def test_not_grow_stack_when_nesting_the_same_interceptor_around_a_supervi
             ref.tell(str(n))
         # each new interceptor and supervisor replaces the old one, as in Pekko
         assert await probe.receive_message() == ((2, 2) if nested else (1, 1))
+
+
+# --- a write started under a wrapper a handler returns ------------------------------------------
+
+WRAPS: dict[str, Callable[[Behavior[Any]], Behavior[Any]]] = {
+    "intercept": Behaviors.intercept(lambda: Spy([])),
+    "supervise": lambda b: Behaviors.supervise(b).on_failure(SupervisorStrategy.resume()),
+}
+
+
+def wrapping_adder(
+    store: InMemoryStore[int],
+    wrap: Callable[[Behavior[Any]], Behavior[Any]],
+    events: ActorRef[str],
+) -> Behavior[Add]:
+    """A persisted adder at "c" whose handler returns its next behavior, the write, in ``wrap``,
+    and which tells ``events`` of its PostStop."""
+
+    @Behaviors.persisted(store)
+    def counter(total: int) -> Behavior[Add]:
+        @Behaviors.receive_message
+        def on_message(msg: Add) -> Behavior[Add]:
+            return wrap(counter(total + msg.n).then_reply(msg.reply_to, total + msg.n))
+
+        def on_signal(_ctx: ActorContext[Add], sig: Signal) -> Behavior[Add]:
+            if sig is PostStop:
+                events.tell(f"post-stop at {total}")
+            return Behaviors.same
+
+        return on_message.receive_signal(on_signal)
+
+    return counter.recover("c", empty=0)
+
+
+@pytest.mark.parametrize("wrap", WRAPS)
+async def test_a_stop_during_a_write_a_handler_wrapped_reaches_the_pre_write_behavior(wrap: str):
+    store = FailingFirstSave()  # the gate stays shut: the write is in flight at the stop
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        events: TestProbe[str] = testkit.create_test_probe()
+        ref = testkit.spawn(wrapping_adder(store, WRAPS[wrap], events.ref))
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.saving)
+        await testkit.stop(ref)
+        await events.expect_message("post-stop at 0")
+
+
+@pytest.mark.parametrize("wrap", WRAPS)
+async def test_resume_after_a_failed_write_a_handler_wrapped_goes_back_to_the_pre_write_behavior(
+    wrap: str,
+):
+    store = FailingFirstSave()
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        events: TestProbe[str] = testkit.create_test_probe()
+        actor = wrapping_adder(store, WRAPS[wrap], events.ref)
+        ref = testkit.spawn(Behaviors.supervise(actor).on_failure(SupervisorStrategy.resume()))
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.saving)
+        ref.tell(Add(2, probe.ref))  # stashed behind the write, which then fails
+        store.gate.set()
+        await probe.expect_message(2)  # the pre-write behavior, at 0, takes the stashed Add(2)
+    assert store.states["c"] == (2, 1)

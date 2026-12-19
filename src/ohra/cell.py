@@ -192,9 +192,10 @@ class _Target:
     cell: ActorCell[Any]
     inner: Behavior[Any]
     signal: bool = False
+    visible: Behavior[Any] | None = None  # for a Holding the start reaches, see _start
 
     async def start(self, ctx: ActorContext[Any], /) -> Behavior[Any]:
-        return await self.cell._start(self.inner)  # pyright: ignore[reportPrivateUsage]
+        return await self.cell._start(self.inner, self.visible)  # pyright: ignore[reportPrivateUsage]
 
     async def __call__(self, ctx: ActorContext[Any], item: Any, /) -> Behavior[Any]:
         if self.signal:
@@ -862,8 +863,10 @@ class ActorCell[T]:
 
     # --- behavior interpretation ---------------------------------------------------
 
-    async def _start(self, b: Behavior[T]) -> Behavior[T]:
-        """Turn a behavior into one that can receive: run setup, wrap supervisors."""
+    async def _start(self, b: Behavior[T], visible: Behavior[T] | None = None) -> Behavior[T]:
+        """Turn a behavior into one that can receive: run setup, wrap supervisors. A Holding it
+        reaches, through supervisors and interceptors too, gets ``visible``, the behavior from
+        before the write, if it has none."""
         while True:
             if isinstance(b, Setup):
                 b = await _call(b.factory, self.ctx)
@@ -872,25 +875,28 @@ class ActorCell[T]:
             elif isinstance(b, PoolRouter):
                 b = b.start(self.ctx)
             elif isinstance(b, Unstash):
-                b = await self._unstash(await self._start(b.behavior), b)
+                b = await self._unstash(await self._start(b.behavior, visible), b)
             elif isinstance(b, Supervised):
-                return await self._start_supervised(b)
+                return await self._start_supervised(b, visible)
             elif isinstance(b, Intercepted):
                 # Pekko's InterceptorImpl.preStart: around_start, then start and deduplicate
                 t = cast(Intercepted[T, Any], b)
                 i = t.factory()
-                return _wrap(
-                    i, await self._start(await i.around_start(self.ctx, _Target(self, t.inner)))
-                )
+                target = _Target(self, t.inner, visible=visible)
+                return _wrap(i, await self._start(await i.around_start(self.ctx, target)))
             elif b is SAME or b is UNHANDLED:
                 raise ValueError(f"{b!r} is not allowed as an initial behavior")
+            elif visible is not None and isinstance(b, Holding) and b.visible is None:
+                return replace(b, visible=visible)
             else:
                 return b
 
-    async def _start_supervised(self, template: Supervised[T]) -> Behavior[T]:
+    async def _start_supervised(
+        self, template: Supervised[T], visible: Behavior[T] | None = None
+    ) -> Behavior[T]:
         sup = _Supervisor(template)
         try:
-            inner = await self._start(template.initial)
+            inner = await self._start(template.initial, visible)
         except template.exc_type as e:
             return await self._on_failure(sup, e, during_start=True)
         return _rewrap(sup, inner)
@@ -900,10 +906,7 @@ class ActorCell[T]:
             return current
         if isinstance(nb, Unstash):
             return await self._unstash(await self._canonicalize(nb.behavior, current), nb)
-        started = await self._start(nb)
-        if isinstance(started, Holding) and started.visible is None:
-            return replace(started, visible=current)
-        return started
+        return await self._start(nb, current)
 
     async def _unstash(self, b: Behavior[T], u: Unstash[T]) -> Behavior[T]:
         replay = self._replays[-1] if self._replays else None

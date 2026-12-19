@@ -270,6 +270,34 @@ Each role has its own Replicator for sharding's data: `/system/sharding/replicat
 
 The coordinator allocates no shard until enough regions have registered: `min_nr_of_members` of the cluster's settings, or with a role, that role's `min_nr_of_members_of_role` (1 when it names none), as Pekko's `minMembers`. A request for a shard's home before then is ignored, and the region asks again on its retry interval.
 
+#### Health check
+
+A region that has not yet registered with its coordinator buffers every message it gets. `ClusterShardingHealthCheck` keeps a pod's `/ready` ([chapter 8](08-management-and-kubernetes.md#how-it-works)) failing until the local regions of the entity types it names have registered, so Kubernetes sends no traffic that would only wait in a buffer. Add it in code on every member that calls `init` for those types:
+
+```python
+from cart import CartCmd, cart
+from ohra import (
+    ActorSystem,
+    ClusterSharding,
+    ClusterShardingHealthCheck,
+    ClusterShardingHealthCheckSettings,
+    Entity,
+    EntityTypeKey,
+    Management,
+)
+
+CART = EntityTypeKey[CartCmd]("Cart")
+
+
+def start(system: ActorSystem[None]) -> None:
+    ClusterSharding(system).init(Entity(CART, lambda ctx: cart({})))
+    settings = ClusterShardingHealthCheckSettings(names=frozenset({"Cart"}), timeout=0.5)
+    check = ClusterShardingHealthCheck(system, settings)
+    Management(system).health.add_readiness_check("sharding", check)
+```
+
+The check asks each named region whether it has a coordinator and passes when all say yes; from then on it passes without asking, so a later coordinator move cannot fail every pod at once. `timeout` (5.0 s by default) bounds a region's answer; keep it below Management's `check_timeout` (1.0 s), or Management times the check out first. `disabled_after` (10.0 s by default) counts from the first check made while the member is Up; once it has passed, the check passes without asking. With no names the check always passes, and a name that `init` was not called for on this node fails it.
+
 ### Passivation strategies
 
 Passivation stops an entity that is not needed, to free its memory. Pekko decides which entity with a strategy, and `ClusterShardingSettings.passivation_strategy_settings` describes one. The strategies, from Pekko's documentation:

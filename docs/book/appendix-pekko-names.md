@@ -125,6 +125,8 @@
 | `util.MessageBufferMap` | `ohra.util.message_buffer.MessageBufferMap` |
 | `ShardRegion.HandOffStopper`, `ShardInitialized`, `ShardsUpdated` | internal, in `shard.py`: `hand_off_stopper`, `ShardInitialized`, `ShardsUpdated` |
 | `ShardRegion.SetActiveEntityLimit` | `SetActiveEntityLimit` |
+| `ClusterShardingHealthCheck`, `ClusterShardingHealthCheckSettings(names, timeout, disableAfter)`, `pekko.cluster.sharding.healthcheck.names / timeout / disabled-after` | `ClusterShardingHealthCheck(system, settings)`, `ClusterShardingHealthCheckSettings(names=frozenset(), timeout=5.0, disabled_after=10.0)`, seconds; added with `Management(system).health.add_readiness_check(name, check)` |
+| `ShardRegion.GetShardRegionStatus`, `ShardRegionStatus(typeName, registeredWithCoordinator)` (internal) | internal, in `shard.py`: `GetShardRegionStatus(reply_to)`, `ShardRegionStatus(type_name, registered_with_coordinator)` |
 | `ShardRegion.GetShardRegionStats`, `ShardRegionStats` | `GetShardRegionStats(reply_to)`, `ShardRegionStats(stats, failed)` |
 | `ShardRegion.GetClusterShardingStats(timeout)`, `ClusterShardingStats`; typed `GetClusterShardingStats(entityTypeKey, timeout, replyTo)` | `GetClusterShardingStats(timeout, reply_to)`, `ClusterShardingStats`; `region.tell(GetClusterShardingStats(timeout, reply_to))` |
 | `Shard.GetShardStats`, `ShardStats` | internal, in `shard.py`: `GetShardStats(reply_to)`, `ShardStats(shard_id, entity_count)` |

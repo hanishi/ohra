@@ -25,7 +25,7 @@ Each term in plain words, with the chapter that introduces it. [Appendix A](appe
 - **Gossip.** How nodes share the membership list. Every second each node tells another what it knows, and a clock on each version says which version is newer. [Chapter 5](05-cluster.md#the-idea)
 - **Guardian.** The first actor, the one you pass to `ActorSystem(...)`. The system itself is a ref to it. [Chapter 2](02-actor-system.md#the-idea)
 - **Hand-over.** When the oldest node leaves, it stops its singleton and tells the next oldest to start one. Shards move the same way, by **hand-off**. [Chapter 6](06-singleton.md#the-idea), [chapter 7](07-sharding.md#how-it-works)
-- **Health check.** An HTTP route that Kubernetes calls to ask a pod whether it is alive (`/alive`) or ready for traffic (`/ready`). [Chapter 8](08-management-and-kubernetes.md#the-idea)
+- **Health check.** An HTTP route that Kubernetes calls to ask a pod whether it is alive (`/alive`) or ready for traffic (`/ready`). [Chapter 8](08-management-and-kubernetes.md#the-idea); the sharding check, [chapter 7](07-sharding.md#health-check)
 - **Leader.** The reachable node with the lowest address. It is the only node that changes members' statuses. [Chapter 5](05-cluster.md#the-idea)
 - **Mailbox.** An actor's queue of messages waiting to be handled. [Chapter 1](01-actors.md#the-idea)
 - **Management.** The small HTTP server on each node that serves the health checks, read-only cluster routes and the bootstrap. [Chapter 8](08-management-and-kubernetes.md#the-idea)

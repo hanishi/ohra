@@ -22,11 +22,13 @@ from .shard import (
     Entity,
     GetClusterShardingStats,
     GetShardRegionState,
+    GetShardRegionStatus,
     GetShardRegionStats,
     HandOff,
     SetActiveEntityLimit,
     ShardingEnvelope,
     ShardInitialized,
+    ShardRegionStatus,
     ShardsUpdated,
     ShardStopped,
     StartEntities,
@@ -499,6 +501,8 @@ def region_behavior(
                             type_name, shards, reply_to, settings.shard_region_query_timeout
                         )
                     )
+                case GetShardRegionStatus(reply_to):
+                    reply_to.tell(ShardRegionStatus(type_name, coordinator is not None))
                 case GetShardRegionStats(reply_to):
                     ctx.spawn_anonymous(
                         region_stats_query(

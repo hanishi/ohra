@@ -29,6 +29,7 @@ from .coordinator import (
 )
 from .region import _ExitingProgress, region_behavior  # pyright: ignore[reportPrivateUsage]
 from .remember_entities import DDataRememberEntitiesProvider
+from .health_check import ClusterShardingHealthCheck, ClusterShardingHealthCheckSettings
 from .delivery import ShardingConsumerController, ShardingProducerController
 from .message_extractor import (
     HashCodeMessageExtractor,
@@ -77,6 +78,8 @@ if TYPE_CHECKING:
 __all__ = [
     "ChangeNumberOfProcesses",
     "ClusterSharding",
+    "ClusterShardingHealthCheck",
+    "ClusterShardingHealthCheckSettings",
     "ClusterShardingSettings",
     "ClusterShardingStats",
     "CoordinatorState",

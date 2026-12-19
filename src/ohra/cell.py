@@ -17,7 +17,8 @@ import random
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, cast
+from types import UnionType
+from typing import TYPE_CHECKING, Any, TypeAliasType, Union, cast, get_args, get_origin
 
 from .behavior import (
     SAME,
@@ -25,6 +26,7 @@ from .behavior import (
     POISON_PILL,
     Behavior,
     BehaviorInterceptor,
+    Held,
     Holding,
     Intercepted,
     MaybeAwaitable,
@@ -173,6 +175,9 @@ class _Supervisor[T](Behavior[T]):
     attempt: int = 0
     stash: deque[Any] | None = None
     token: object = field(default_factory=object)
+    # what a failed store call held, for the backoff restart: apart from ``stash``, as it goes
+    # below the new incarnation's interceptors
+    held: Held | None = None
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -209,6 +214,18 @@ def _internal(item: object) -> bool:
     return (
         isinstance(item, (StoreAnswer, _BackoffRestart, _ResetRestartCount)) or item is POISON_PILL
     )
+
+
+def _classes(c: Any) -> tuple[Any, ...]:
+    """An ``intercept_message_class`` as ``isinstance`` takes it: ``type`` aliases, unions and
+    tuples, nested in any way, become one tuple of classes."""
+    if isinstance(c, TypeAliasType):
+        return _classes(c.__value__)
+    if isinstance(c, tuple):
+        return tuple(x for a in cast(tuple[Any, ...], c) for x in _classes(a))
+    if isinstance(c, UnionType) or get_origin(c) is Union:
+        return tuple(x for a in get_args(c) for x in _classes(a))
+    return (c,)
 
 
 def _in_stack(b: Behavior[Any] | None, interceptor: BehaviorInterceptor[Any, Any]) -> bool:
@@ -343,7 +360,9 @@ def _rewrap[T](sup: _Supervisor[T], b: Behavior[T]) -> Behavior[T]:
     search goes through interceptors, as Pekko's goes through its interceptor stack."""
     if isinstance(b, Stopped):
         return b
-    inner = _uncovered(b)
+    inner: Behavior[Any] | None = b
+    if isinstance(inner, _Interceptor):  # no call on the plain path
+        inner = _uncovered(cast(Behavior[Any], inner))
     while isinstance(inner, _Supervisor):
         if inner.template.exc_type is sup.template.exc_type:
             return b
@@ -868,6 +887,10 @@ class ActorCell[T]:
         reaches, through supervisors and interceptors too, gets ``visible``, the behavior from
         before the write, if it has none."""
         while True:
+            if isinstance(b, Receive):  # the common case, ready to receive
+                if visible is not None and isinstance(b, Holding) and b.visible is None:
+                    return replace(b, visible=visible)
+                return b
             if isinstance(b, Setup):
                 b = await _call(b.factory, self.ctx)
             elif isinstance(b, WithTimers):
@@ -882,12 +905,14 @@ class ActorCell[T]:
                 # Pekko's InterceptorImpl.preStart: around_start, then start and deduplicate
                 t = cast(Intercepted[T, Any], b)
                 i = t.factory()
+                cls = i.intercept_message_class
+                if cls is not None and not isinstance(cls, type):  # resolved once, here
+                    i.intercept_message_class = _classes(cls)
                 target = _Target(self, t.inner, visible=visible)
-                return _wrap(i, await self._start(await i.around_start(self.ctx, target)))
+                started = await i.around_start(self.ctx, target)
+                return _wrap(i, await self._start(started, visible))
             elif b is SAME or b is UNHANDLED:
                 raise ValueError(f"{b!r} is not allowed as an initial behavior")
-            elif visible is not None and isinstance(b, Holding) and b.visible is None:
-                return replace(b, visible=visible)
             else:
                 return b
 
@@ -1019,17 +1044,7 @@ class ActorCell[T]:
 
     async def _receive(self, b: Behavior[T], msg: Any) -> Behavior[T]:
         """Pekko's ``Behavior.interpretMessage``: ``SAME``, ``UNHANDLED`` or the next behavior,
-        started."""
-        if isinstance(b, _Supervisor):
-            return await self._supervise(b, msg, is_signal=False)
-        if isinstance(b, _Interceptor):
-            w = cast(_Interceptor[T, Any], b)
-            cls = w.interceptor.intercept_message_class
-            if cls is not None and isinstance(msg, cls) and not _internal(msg):
-                nb = await w.interceptor.around_receive(self.ctx, msg, _Target(self, w.inner))
-            else:
-                nb = await self._receive(w.inner, msg)
-            return await self._intercepted(w, nb)
+        started. A Receive comes first: neither wrapper is one, and it is the common case."""
         if isinstance(b, Receive):
             r = b
             if isinstance(msg, StoreAnswer) and not isinstance(r, Holding):
@@ -1038,23 +1053,21 @@ class ActorCell[T]:
             if nb is SAME or nb is UNHANDLED:
                 return nb
             return await self._canonicalize(nb, r)
+        if isinstance(b, _Supervisor):
+            return await self._supervise(b, msg, is_signal=False)
+        if isinstance(b, _Interceptor):
+            w = cast(_Interceptor[T, Any], b)
+            # resolved by _start when it made the interceptor: no alias is left
+            cls = cast("type | tuple[Any, ...] | None", w.interceptor.intercept_message_class)
+            if cls is not None and isinstance(msg, cls) and not _internal(msg):
+                nb = await w.interceptor.around_receive(self.ctx, msg, _Target(self, w.inner))
+            else:
+                nb = await self._receive(w.inner, msg)
+            return await self._intercepted(w, nb)
         raise TypeError(f"cannot deliver to {b!r}")
 
     async def _on_signal(self, b: Behavior[T], sig: Signal) -> Behavior[T]:
         """Pekko's ``Behavior.interpretSignal``: as ``_receive``, for a signal."""
-        if isinstance(b, _Supervisor):
-            return await self._supervise(b, sig, is_signal=True)
-        if isinstance(b, _Interceptor):
-            w = cast(_Interceptor[T, Any], b)
-            if _internal(sig):
-                return await self._intercepted(w, await self._on_signal(w.inner, sig))
-            target = _Target(self, w.inner, signal=True)
-            nb = await self._intercepted(
-                w, await w.interceptor.around_signal(self.ctx, sig, target)
-            )
-            if nb is UNHANDLED and isinstance(sig, Terminated):
-                raise DeathPactError(sig.ref)  # Pekko's interpretSignal checks at each level
-            return nb
         if isinstance(b, Receive):
             r = b
             if isinstance(sig, (_BackoffRestart, _ResetRestartCount)):
@@ -1069,6 +1082,19 @@ class ActorCell[T]:
             if nb is SAME or nb is UNHANDLED:
                 return nb
             return await self._canonicalize(nb, r)
+        if isinstance(b, _Supervisor):
+            return await self._supervise(b, sig, is_signal=True)
+        if isinstance(b, _Interceptor):
+            w = cast(_Interceptor[T, Any], b)
+            if _internal(sig):
+                return await self._intercepted(w, await self._on_signal(w.inner, sig))
+            target = _Target(self, w.inner, signal=True)
+            nb = await self._intercepted(
+                w, await w.interceptor.around_signal(self.ctx, sig, target)
+            )
+            if nb is UNHANDLED and isinstance(sig, Terminated):
+                raise DeathPactError(sig.ref)  # Pekko's interpretSignal checks at each level
+            return nb
         return SAME
 
     async def _intercepted(self, w: _Interceptor[T, Any], nb: Behavior[Any]) -> Behavior[T]:
@@ -1076,6 +1102,9 @@ class ActorCell[T]:
         rest is started and wrapped again. An unchanged inner is checked too: a supervisor in
         it changes in place, and may hold the same interceptor now."""
         if nb is SAME or nb is UNHANDLED:
+            # Not quite Pekko's: if the target's inner is a supervisor, _rewrap has already put
+            # the target's result in it, in place, so returning SAME keeps that change, where
+            # Pekko's value would drop it (appendix B)
             return nb
         started = await self._canonicalize(nb, w.inner)
         if started is w.inner and not _in_stack(started, w.interceptor):
@@ -1153,11 +1182,8 @@ class ActorCell[T]:
                 if stop_children:
                     await self._stop_children()
                 inner = await self._start(sup.template.initial)
-                if isinstance(held, Holding) and not isinstance(inner, Stopped):
-                    # what came during the failed store call goes to the new incarnation
-                    h = held.held
-                    carried = Unstash(h.stash, inner, tuple(h.signals), h.poisoned)
-                    inner = await self._unstash(inner, carried)
+                if isinstance(held, Holding):  # what came during the failed store call
+                    inner = await self._carry(held.held, inner, held.held.poisoned)
                 return _rewrap(sup, inner)
             case Backoff():
                 if 0 <= strategy.max_restarts <= sup.attempt:
@@ -1169,9 +1195,9 @@ class ActorCell[T]:
                 if sup.stash is None:
                     sup.stash = deque()
                 if isinstance(held, Holding):  # what came during the failed store call
-                    h = held.held
-                    held_back = [*h.signals, *h.stash, *([_POISON] if h.poisoned else [])]
-                    sup.stash.extendleft(reversed(held_back))
+                    sup.held = held.held  # carried at the restart, before the stash
+                    if held.held.poisoned:  # the stop came before what the stash gets meanwhile
+                        sup.stash.appendleft(_POISON)
                 delay = strategy.delay(sup.attempt, random.random())
                 sup.attempt += 1
                 self.log.warning("restarting in %.3fs after %r", delay, e)
@@ -1179,6 +1205,16 @@ class ActorCell[T]:
                 return sup
             case _:
                 raise e
+
+    async def _carry(self, h: Held, inner: Behavior[T], stop_after: bool) -> Behavior[T]:
+        """What a failed store call held, signals first, to the restarted ``inner``: below its
+        interceptors, which may change the message type and saw these once already, then
+        wrapped in them again, as a resume does."""
+        if isinstance(inner, Stopped):
+            return inner
+        core = cast(Behavior[T], _uncovered(inner))
+        carried = Unstash(h.stash, core, tuple(h.signals), stop_after)
+        return await self._reintercept(inner, await self._unstash(core, carried))
 
     async def _reintercept(self, b: Behavior[T] | None, resumed: Behavior[Any]) -> Behavior[T]:
         """``resumed`` in place of the Holding under ``b``'s interceptors, which wrap it again,
@@ -1215,6 +1251,9 @@ class ActorCell[T]:
         try:
             try:
                 inner = await self._start(sup.template.initial)
+                if sup.held is not None:  # carried before the stash, which came after it
+                    held, sup.held = sup.held, None
+                    inner = await self._carry(held, inner, False)  # the stop is in the stash
             except sup.template.exc_type as e:
                 sup.stash, stash = stash, deque[Any]()  # backing off again: the stash goes back
                 return await self._on_failure(sup, e, during_start=False)
@@ -1274,6 +1313,8 @@ class ActorCell[T]:
         for m in holding.held.stash if holding is not None else ():
             self.system.dead_letter(m, self.ref)  # commands stashed during a store call
         backing_off = _backing_off(self._last_live)
+        if backing_off is not None and backing_off.held is not None:
+            self._dead_letters(backing_off.held.stash)  # held by a store call that failed
         if backing_off is not None and backing_off.stash is not None:
             self._dead_letters(backing_off.stash)  # messages stashed during a backoff
         self._dead_letters(self._user)

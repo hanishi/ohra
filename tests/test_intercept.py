@@ -28,7 +28,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Callable
 from typing import Any, cast
 
@@ -464,6 +464,68 @@ async def test_be_able_to_intercept_message_subclasses():
         await probe.expect_message_type(B)
 
 
+@dataclass(frozen=True)
+class Ping:
+    s: str
+
+
+@dataclass(frozen=True)
+class Pong:
+    s: str
+
+
+@dataclass(frozen=True)
+class Other:
+    s: str
+
+
+type PingPong = Ping | Pong
+
+
+class UpperUnion(BehaviorInterceptor[Any, Any]):
+    intercept_message_class = Ping | Pong
+
+    async def around_receive(
+        self, ctx: ActorContext[Any], msg: Any, target: ReceiveTarget[Any]
+    ) -> Behavior[Any]:
+        return await target(ctx, replace(msg, s=msg.s.upper()))
+
+
+class UpperAlias(UpperUnion):
+    intercept_message_class = PingPong
+
+
+class UpperAliasInUnion(UpperUnion):
+    intercept_message_class = PingPong | Pong
+
+
+class UpperTuple(UpperUnion):
+    intercept_message_class = (Ping, Pong)
+
+
+@pytest.mark.parametrize(
+    "interceptor",
+    [UpperUnion, UpperAlias, UpperAliasInUnion, UpperTuple],
+    ids=["union", "alias", "alias-in-union", "tuple"],
+)
+async def test_intercept_a_union_an_alias_or_a_tuple_of_message_classes(
+    interceptor: type[UpperUnion],
+):
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[str] = testkit.create_test_probe()
+
+        @Behaviors.receive_message
+        def echo(msg: Ping | Pong | Other) -> Behavior[Any]:
+            probe.ref.tell(msg.s)
+            return Behaviors.same
+
+        ref = testkit.spawn(Behaviors.intercept(interceptor)(echo))
+        for msg in (Ping("a"), Pong("b"), Other("c")):
+            ref.tell(msg)
+        for s in ("A", "B", "c"):  # Other is not in the class: it bypasses the interceptor
+            await probe.expect_message(s)
+
+
 async def test_intercept_post_stop():
     async with ActorTestKit() as testkit:
         probe: TestProbe[str] = testkit.create_test_probe()
@@ -871,11 +933,75 @@ async def test_an_intercepted_persisted_actor_under_supervise_keeps_its_stash_wh
         last = Add(3, probe.ref)
         ref.tell(last)
         await probe.expect_message(5)
-        # a restart's new interceptor sees the held Add(2) again; a resume's kept one does not
+        # no interceptor sees the held Add(2) again: it goes below them
         first, held = Add(1, probe.ref), Add(2, probe.ref)
-        again = [] if strategy == SupervisorStrategy.resume() else [PreRestart, held]
-        assert seen == ([first, held, *again, last] if intercepted else [])
+        restarted = [] if strategy == SupervisorStrategy.resume() else [PreRestart]
+        assert seen == ([first, held, *restarted, last] if intercepted else [])
     assert store.states["c"] == (5, 2)
+
+
+@dataclass(frozen=True)
+class Plus:
+    n: int
+    reply_to: ActorRef[int]
+
+
+class PlusToAdd(BehaviorInterceptor[Plus, Add]):
+    """Changes the message type, as ``transform_messages`` does: anything but a Plus is
+    unhandled."""
+
+    async def around_receive(
+        self, ctx: ActorContext[Plus], msg: Plus, target: ReceiveTarget[Add]
+    ) -> Behavior[Add]:
+        match msg:
+            case Plus(n, reply_to):
+                return await target(ctx, Add(n, reply_to))
+            case _:
+                return Behaviors.unhandled
+
+
+@pytest.mark.parametrize(
+    "strategy",
+    [SupervisorStrategy.restart(), SupervisorStrategy.restart_with_backoff(0.01, 0.01, 0)],
+    ids=["restart", "backoff"],
+)
+async def test_commands_held_during_a_failed_write_reach_the_inner_type_past_a_restart(
+    strategy: SupervisorStrategy,
+):
+    store = FailingFirstSave()
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        actor = Behaviors.intercept(PlusToAdd)(adder(store, None))
+        ref = testkit.spawn(Behaviors.supervise(actor).on_failure(strategy))
+        ref.tell(Plus(1, probe.ref))
+        await eventually(lambda: store.saving)
+        ref.tell(Plus(2, probe.ref))  # held as Add(2), behind the write, which then fails
+        store.gate.set()
+        await probe.expect_message(2)  # the Add(2) goes to the new incarnation, not PlusToAdd
+        ref.tell(Plus(3, probe.ref))
+        await probe.expect_message(5)
+    assert store.states["c"] == (5, 2)
+
+
+@pytest.mark.parametrize("intercepted", [False, True], ids=["plain", "intercepted"])
+async def test_a_stop_during_a_backoff_dead_letters_the_commands_a_failed_write_held(
+    intercepted: bool, caplog: pytest.LogCaptureFixture
+):
+    store = FailingFirstSave()
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        dead = testkit.create_dead_letter_probe()
+        actor = adder(store, [] if intercepted else None)
+        backoff = SupervisorStrategy.restart_with_backoff(60, 60, 0)
+        ref = testkit.spawn(Behaviors.supervise(actor).on_failure(backoff))
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.saving)
+        held = Add(2, probe.ref)
+        ref.tell(held)
+        store.gate.set()
+        await eventually(lambda: "restarting in" in caplog.text)  # the backoff holds Add(2)
+        await testkit.stop(ref)
+        assert (await dead.receive_message()).message == held
 
 
 @pytest.mark.parametrize("intercepted", [False, True], ids=["plain", "intercepted"])
@@ -1006,6 +1132,9 @@ async def test_not_grow_stack_when_nesting_the_same_interceptor_around_a_supervi
 WRAPS: dict[str, Callable[[Behavior[Any]], Behavior[Any]]] = {
     "intercept": Behaviors.intercept(lambda: Spy([])),
     "supervise": lambda b: Behaviors.supervise(b).on_failure(SupervisorStrategy.resume()),
+    "intercept-supervise": lambda b: Behaviors.intercept(lambda: Spy([]))(
+        Behaviors.supervise(b).on_failure(SupervisorStrategy.resume())
+    ),
 }
 
 
@@ -1044,6 +1173,7 @@ async def test_a_stop_during_a_write_a_handler_wrapped_reaches_the_pre_write_beh
         await eventually(lambda: store.saving)
         await testkit.stop(ref)
         await events.expect_message("post-stop at 0")
+        await events.expect_no_message(0.1)  # once
 
 
 @pytest.mark.parametrize("wrap", WRAPS)

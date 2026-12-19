@@ -11,7 +11,8 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol, final
+from types import UnionType
+from typing import TYPE_CHECKING, Any, Protocol, TypeAliasType, final
 
 from .signals import Signal
 from .supervision import SupervisorStrategy
@@ -224,10 +225,12 @@ class BehaviorInterceptor[O, I](ABC):
     signal it gets, as a ``Behavior[O]``. Wrap a behavior with ``Behaviors.intercept``.
 
     Only messages that are instances of ``intercept_message_class`` are intercepted (Pekko's
-    ``ClassTag``); others, such as a private protocol, go to the inner behavior untouched. None
-    intercepts no messages."""
+    ``ClassTag``); others, such as a private protocol, go to the inner behavior untouched. It is
+    a class, a union (``A | B``), a ``type`` alias of one (``type Cmd = A | B``) or a tuple of
+    classes; the runtime resolves it once, when it makes the interceptor. None intercepts no
+    messages."""
 
-    intercept_message_class: type | None = object
+    intercept_message_class: type | UnionType | TypeAliasType | tuple[type, ...] | None = object
 
     async def around_start(self, ctx: ActorContext[O], target: PreStartTarget[I]) -> Behavior[I]:
         """Intercept the actor's start; ``await target.start(ctx)`` starts the inner behavior.

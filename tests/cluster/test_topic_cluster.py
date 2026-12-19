@@ -153,7 +153,9 @@ async def test_a_message_that_cannot_cross_nodes_is_logged_and_kept_on_its_node(
             topic[first].tell(Topic.Publish(Plain("x")))
             await topic_probe[first].expect_message(Plain("x"))
             await topic_probe[second].expect_no_message()
-        assert "Failed to serialize message [Plain]." in caplog.text
+        # Pekko's Encoder names the top-level message; the payload's type is in the error
+        assert "Failed to serialize message [_MessagePublished]." in caplog.text
+        assert "Plain is not registered" in caplog.text
         await await_stats(first, topic[first], 1, 2)  # the topic lives on
 
 
@@ -207,9 +209,9 @@ async def test_an_oversized_message_is_logged_and_dropped_for_the_other_node(
             topic[first].tell(Topic.Publish(big))
             await topic_probe[first].expect_message(big)
             d = await dropped.receive_message()
-        assert "Failed to serialize oversized message [str]." in caplog.text
+        assert "Failed to serialize oversized message [_MessagePublished]." in caplog.text
         assert d.reason.startswith("Discarding oversized payload sent to ")
-        assert f"max allowed size {2**16} bytes. Message type [str]." in d.reason
+        assert f"max allowed size {2**16} bytes. Message type [_MessagePublished]." in d.reason
         await topic_probe[second].expect_no_message()
 
 

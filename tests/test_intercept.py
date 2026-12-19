@@ -503,10 +503,18 @@ class UpperTuple(UpperUnion):
     intercept_message_class = (Ping, Pong)
 
 
+@dataclass(frozen=True)
+class UpperFrozen(UpperUnion):
+    """Immutable, as Pekko's own interceptors are case classes: the runtime must not write the
+    resolved class onto it."""
+
+    intercept_message_class = PingPong
+
+
 @pytest.mark.parametrize(
     "interceptor",
-    [UpperUnion, UpperAlias, UpperAliasInUnion, UpperTuple],
-    ids=["union", "alias", "alias-in-union", "tuple"],
+    [UpperUnion, UpperAlias, UpperAliasInUnion, UpperTuple, UpperFrozen],
+    ids=["union", "alias", "alias-in-union", "tuple", "frozen-alias"],
 )
 async def test_intercept_a_union_an_alias_or_a_tuple_of_message_classes(
     interceptor: type[UpperUnion],
@@ -1002,6 +1010,39 @@ async def test_a_stop_during_a_backoff_dead_letters_the_commands_a_failed_write_
         await eventually(lambda: "restarting in" in caplog.text)  # the backoff holds Add(2)
         await testkit.stop(ref)
         assert (await dead.receive_message()).message == held
+
+
+async def test_held_commands_a_failing_backoff_restart_did_not_reach_wait_for_the_next_one():
+    store, starts = FailingFirstSave(), 0
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+
+        @Behaviors.setup
+        def incarnation(_ctx: ActorContext[Add]) -> Behavior[Add]:
+            nonlocal starts
+            starts += 1
+            if starts == 1:
+                return adder(store, None)  # persisted: its first write fails
+            fails = starts == 2  # the first restart fails on the first held command
+
+            @Behaviors.receive_message
+            def plain(msg: Add) -> Behavior[Add]:
+                if fails:
+                    raise ValueError(msg)
+                msg.reply_to.tell(-msg.n)
+                return Behaviors.same
+
+            return plain
+
+        backoff = SupervisorStrategy.restart_with_backoff(0.01, 0.01, 0)
+        ref = testkit.spawn(Behaviors.supervise(incarnation).on_failure(backoff))
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.saving)
+        ref.tell(Add(2, probe.ref))
+        ref.tell(Add(3, probe.ref))  # both held behind the write, which then fails
+        store.gate.set()
+        await probe.expect_message(-3)  # Add(2) failed the first restart; Add(3) waited
+        assert starts == 3
 
 
 @pytest.mark.parametrize("intercepted", [False, True], ids=["plain", "intercepted"])

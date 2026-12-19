@@ -187,6 +187,9 @@ class _Interceptor[O, I](Behavior[O]):
 
     interceptor: BehaviorInterceptor[O, I]
     inner: Behavior[I]
+    # the interceptor's intercept_message_class, as isinstance takes it: resolved once, when the
+    # interceptor is made, and kept here, since the interceptor may be immutable
+    classes: type | tuple[Any, ...] | None
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -243,12 +246,16 @@ def _in_stack(b: Behavior[Any] | None, interceptor: BehaviorInterceptor[Any, Any
             return False
 
 
-def _wrap[O, I](interceptor: BehaviorInterceptor[O, I], started: Behavior[I]) -> Behavior[O]:
+def _wrap[O, I](
+    interceptor: BehaviorInterceptor[O, I],
+    started: Behavior[I],
+    classes: type | tuple[Any, ...] | None,
+) -> Behavior[O]:
     """Pekko's ``InterceptorImpl.deduplicate`` on a started behavior: a stopped one unwraps, and
     one with the same interceptor further in is not wrapped again."""
     if isinstance(started, Stopped) or _in_stack(started, interceptor):
         return cast(Behavior[O], started)
-    return _Interceptor(interceptor, started)
+    return _Interceptor(interceptor, started, classes)
 
 
 # --- timers -------------------------------------------------------------------------
@@ -906,11 +913,10 @@ class ActorCell[T]:
                 t = cast(Intercepted[T, Any], b)
                 i = t.factory()
                 cls = i.intercept_message_class
-                if cls is not None and not isinstance(cls, type):  # resolved once, here
-                    i.intercept_message_class = _classes(cls)
+                classes = cls if cls is None or isinstance(cls, type) else _classes(cls)
                 target = _Target(self, t.inner, visible=visible)
                 started = await i.around_start(self.ctx, target)
-                return _wrap(i, await self._start(started, visible))
+                return _wrap(i, await self._start(started, visible), classes)
             elif b is SAME or b is UNHANDLED:
                 raise ValueError(f"{b!r} is not allowed as an initial behavior")
             else:
@@ -1057,8 +1063,7 @@ class ActorCell[T]:
             return await self._supervise(b, msg, is_signal=False)
         if isinstance(b, _Interceptor):
             w = cast(_Interceptor[T, Any], b)
-            # resolved by _start when it made the interceptor: no alias is left
-            cls = cast("type | tuple[Any, ...] | None", w.interceptor.intercept_message_class)
+            cls = w.classes
             if cls is not None and isinstance(msg, cls) and not _internal(msg):
                 nb = await w.interceptor.around_receive(self.ctx, msg, _Target(self, w.inner))
             else:
@@ -1109,7 +1114,7 @@ class ActorCell[T]:
         started = await self._canonicalize(nb, w.inner)
         if started is w.inner and not _in_stack(started, w.interceptor):
             return w
-        return _wrap(w.interceptor, started)
+        return _wrap(w.interceptor, started, w.classes)
 
     async def _supervise(self, sup: _Supervisor[T], item: Any, is_signal: bool) -> Behavior[T]:
         if isinstance(item, _BackoffRestart) and item.token is sup.token:
@@ -1214,6 +1219,7 @@ class ActorCell[T]:
             return inner
         core = cast(Behavior[T], _uncovered(inner))
         carried = Unstash(h.stash, core, tuple(h.signals), stop_after)
+        h.signals.clear()  # handed over: a retry after a failing carry does not repeat them
         return await self._reintercept(inner, await self._unstash(core, carried))
 
     async def _reintercept(self, b: Behavior[T] | None, resumed: Behavior[Any]) -> Behavior[T]:
@@ -1252,8 +1258,10 @@ class ActorCell[T]:
             try:
                 inner = await self._start(sup.template.initial)
                 if sup.held is not None:  # carried before the stash, which came after it
-                    held, sup.held = sup.held, None
-                    inner = await self._carry(held, inner, False)  # the stop is in the stash
+                    inner = await self._carry(sup.held, inner, False)  # the stop is in the stash
+                    # only now: if the carry fails, what it did not reach waits in sup.held for
+                    # the next restart, or for _finish's dead letters
+                    sup.held = None
             except sup.template.exc_type as e:
                 sup.stash, stash = stash, deque[Any]()  # backing off again: the stash goes back
                 return await self._on_failure(sup, e, during_start=False)

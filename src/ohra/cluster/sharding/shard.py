@@ -358,6 +358,20 @@ class GetShardRegionState:
 
 
 @dataclass(frozen=True)
+class ShardRegionStatus:
+    """Pekko's internal ``ShardRegion.ShardRegionStatus``: whether the region of ``type_name`` has
+    registered with its coordinator. ``ClusterShardingHealthCheck`` asks for it."""
+
+    type_name: str
+    registered_with_coordinator: bool
+
+
+@dataclass(frozen=True)
+class GetShardRegionStatus:
+    reply_to: ActorRef[ShardRegionStatus]
+
+
+@dataclass(frozen=True)
 class CurrentShardState:
     shard: str
     entity_ids: frozenset[str]

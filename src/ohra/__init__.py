@@ -82,6 +82,8 @@ from .cluster.ddata import (
 from .cluster.gossip import Member
 from .cluster.sharding import (
     ClusterSharding,
+    ClusterShardingHealthCheck,
+    ClusterShardingHealthCheckSettings,
     ClusterShardingSettings,
     ClusterShardingStats,
     CurrentShardRegionState,
@@ -272,6 +274,8 @@ __all__ = [
     "ClusterSettings",
     "ClusterShuttingDown",
     "ClusterSharding",
+    "ClusterShardingHealthCheck",
+    "ClusterShardingHealthCheckSettings",
     "ClusterShardingSettings",
     "ClusterShardingStats",
     "ClusterSingleton",

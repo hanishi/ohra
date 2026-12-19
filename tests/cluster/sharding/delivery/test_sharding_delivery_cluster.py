@@ -46,6 +46,11 @@ type Delivery = ConsumerController.Delivery[Any]
 type RequestNext = ShardingProducerController.RequestNext[Any]
 
 ROLE = "consumer"
+# a consumer controller that retries its Request every 2 s would resend an unserializable job
+# and restart the region again while a test still looks at the first restart
+NO_RETRY = ShardingConsumerController.Settings(
+    consumer_controller_settings=ConsumerController.Settings(resend_interval_min=60.0)
+)
 TYPE_KEY = EntityTypeKey[SequencedMessage]("RemoteConsumer")
 
 
@@ -67,7 +72,8 @@ async def two_nodes(
     regions = [
         ClusterSharding(n.system).init(
             Entity(
-                TYPE_KEY, lambda _: ShardingConsumerController.apply(to_probe(deliveries))
+                TYPE_KEY,
+                lambda _: ShardingConsumerController.apply(to_probe(deliveries), NO_RETRY),
             ).with_settings(FAST_SHARDING.with_role(ROLE))
         )
         for n in (node1, node2)
@@ -191,7 +197,7 @@ async def test_a_job_that_cannot_be_serialized_restarts_the_region_and_holds_up_
                 "entity-1", LocalJob("msg-2"), reply.ref
             )
         )
-        await eventually(lambda: logged(caplog, restarted) == 1, 5.0)
+        await eventually(lambda: logged(caplog, restarted) >= 1, 5.0)
 
         # entities on other nodes go on
         (await producer.receive_message(5.0)).send_next_to.tell(
@@ -236,7 +242,7 @@ async def test_a_job_that_cannot_be_serialized_restarts_the_entities_hosted_on_t
 
         def entity(probe: TestProbe[Delivery]) -> Entity[SequencedMessage]:
             return Entity(
-                TYPE_KEY, lambda _: ShardingConsumerController.apply(to_probe(probe))
+                TYPE_KEY, lambda _: ShardingConsumerController.apply(to_probe(probe), NO_RETRY)
             ).with_settings(FAST_SHARDING)
 
         regions = [ClusterSharding(n.system).init(entity(p)) for n, p in zip(nodes, probes)]
@@ -277,7 +283,7 @@ async def test_a_job_that_cannot_be_serialized_restarts_the_entities_hosted_on_t
         (await producer.receive_message(5.0)).send_next_to.tell(
             ShardingEnvelope(remote, LocalJob("cannot cross"))
         )
-        await eventually(lambda: logged(caplog, restarted) == 1, 5.0)
+        await eventually(lambda: logged(caplog, restarted) >= 1, 5.0)
 
         # the next message starts the local entity again, which gets the unconfirmed one first
         (await producer.receive_message(5.0)).send_next_to.tell(

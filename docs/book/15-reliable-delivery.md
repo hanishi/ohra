@@ -1067,7 +1067,7 @@ async def test_every_update_is_saved_once_and_accepted(spec: MultiNodeSpec):
 
 A message to a new entity is followed by no `RequestNext` until the entity's producer controller has asked for it, a round trip to the entity. A message buffered for an entity that already has one is followed by a `RequestNext` at once, showing the new count.
 
-`MessageWithConfirmation(entity_id, message, reply_to)`, sent to `ask_next_to`, is replied to with `Done` once the entity has confirmed it, or, with a durable queue, once it is stored. If the entity confirms only after `internal_ask_timeout`, the reply still comes, within `resend_first_unconfirmed_idle_timeout` of the entity going idle that long.
+`MessageWithConfirmation(entity_id, message, reply_to)`, sent to `ask_next_to`, is replied to with `Done` once the entity has confirmed it, or, with a durable queue, once it is stored. If the entity confirms only after `internal_ask_timeout`, the reply still comes, once the entity has been idle for the longer of `resend_first_unconfirmed_idle_timeout` and `internal_ask_timeout`, checked every half of `resend_first_unconfirmed_idle_timeout`.
 
 ### When an entity stops
 

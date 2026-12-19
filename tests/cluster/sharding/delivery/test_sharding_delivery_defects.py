@@ -67,10 +67,11 @@ def scheduler(testkit: ActorTestKit) -> ExplicitlyTriggeredScheduler:
 
 
 async def entity_1_idle(
-    testkit: ActorTestKit, region: Region
+    testkit: ActorTestKit, region: Region, caplog: pytest.LogCaptureFixture
 ) -> tuple[RequestNext, ActorRef[Any]]:
     """msg-1 sent to entity-1 and confirmed, with no further demand from it; returns the
     producer's ``RequestNext`` and entity-1's producer controller."""
+    caplog.set_level(5, logger="ohra.actor")  # the controller traces each Ack it receives
     controller = spawn_controller(
         testkit, region, ShardingProducerController.Settings(cleanup_unused_after=1.0)
     )
@@ -81,16 +82,18 @@ async def entity_1_idle(
     seq1 = await next_sequenced(region)
     assert seq1.message == Job("msg-1")
     seq1.producer_controller.tell(Request(1, 1, True, False))
-    await ManualTime(testkit.system).time_passes(0.0)  # the Ack has reached the controller
+    await eventually(lambda: logged(caplog, r"Received Ack, confirmed \[1\]") > 0, 5.0)
     return next1, seq1.producer_controller
 
 
-async def test_d1_a_message_right_after_its_entity_is_cleaned_up_is_delivered() -> None:
+async def test_d1_a_message_right_after_its_entity_is_cleaned_up_is_delivered(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     # SPC:515 stops the child and SPC:523 forgets it, then SPC:348-351 spawns a new child under
     # the name of the one still stopping
     async with ActorTestKit(manual_time=True) as testkit:
         region: Region = testkit.create_test_probe()
-        next1, _ = await entity_1_idle(testkit, region)
+        next1, _ = await entity_1_idle(testkit, region, caplog)
 
         # CleanupUnused and the envelope back to back
         scheduler(testkit).time_passes(1.0)
@@ -331,13 +334,15 @@ async def test_d7_messages_held_past_the_buffer_are_dropped_not_failing_the_enti
         assert logged(caplog, r"discarding message because buffer is full") == 1
 
 
-async def test_d8_a_stale_request_next_from_a_cleaned_up_entity_is_not_credited() -> None:
+async def test_d8_a_stale_request_next_from_a_cleaned_up_entity_is_not_credited(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     # SPC:473 assumes it does not happen in practice: a RequestNext in flight from a child that
     # was cleaned up carries the same producerId as the entity's new child, so its message is
     # asked of the stopped child (lost), and the new child's Ack confirms it (SPC:605-607)
     async with ActorTestKit(manual_time=True) as testkit:
         region: Region = testkit.create_test_probe()
-        next1, old_child = await entity_1_idle(testkit, region)
+        next1, old_child = await entity_1_idle(testkit, region, caplog)
 
         # the old child gets demand and asks for more just as it is cleaned up, and the producer
         # sends to the entity again

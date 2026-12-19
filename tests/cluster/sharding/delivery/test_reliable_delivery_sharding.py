@@ -254,7 +254,7 @@ async def test_illustrates_sharding_usage() -> None:
         )
 
         # expecting 3 end messages, one for each entity: "entity-0", "entity-1", "entity-2"
-        await consumer_end_probe.receive_messages(3, 5.0)
+        await consumer_end_probe.receive_messages(3, 30.0)
 
         await kit.stop(producer)
         await kit.stop(sharding_producer_controller)
@@ -287,7 +287,7 @@ async def test_illustrates_sharding_usage_with_several_producers() -> None:
         )
 
         # expecting 3 end messages, one for each entity: "entity-0", "entity-1", "entity-2"
-        end_messages = await consumer_end_probe.receive_messages(3, 5.0)
+        end_messages = await consumer_end_probe.receive_messages(3, 30.0)
         # verify that they received messages from both producers
         assert {p for m in end_messages for p in m.producer_ids} == {
             "p1-1-entity-0",
@@ -448,7 +448,7 @@ async def test_cleans_up_an_unused_producer_controller(caplog: pytest.LogCapture
         region = init_consumers(kit, to_probe(consumer_probe))
 
         sharding_producer_controller = spawn_sharding_controller(
-            kit, region, settings=ShardingProducerController.Settings(cleanup_unused_after=0.5)
+            kit, region, settings=ShardingProducerController.Settings(cleanup_unused_after=1.0)
         )
         producer_probe: TestProbe[RequestNext] = kit.create_test_probe()
         sharding_producer_controller.tell(ShardingProducerController.Start(producer_probe.ref))

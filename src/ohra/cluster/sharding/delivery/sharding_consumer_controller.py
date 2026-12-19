@@ -67,13 +67,12 @@ def _sharding_consumer_controller(
     def setup(ctx: ActorContext[_Command]) -> Behavior[_Command]:
         consumer = ctx.spawn(consumer_behavior(ctx.self), "consumer")
         ctx.watch(consumer)
-        return _wait_for_start(ctx, settings, consumer)
+        return _wait_for_start(settings, consumer)
 
     return setup
 
 
 def _wait_for_start(
-    ctx: ActorContext[_Command],
     settings: ShardingConsumerController.Settings,
     consumer: ActorRef[Any],
 ) -> Behavior[_Command]:
@@ -85,7 +84,7 @@ def _wait_for_start(
                     ctx.unwatch(consumer)
                     ctx.watch(deliver_to)
                     return stash_buffer.unstash_all(
-                        _active(ctx, deliver_to, settings, {}, {}, stash_buffer, frozenset())
+                        _active(deliver_to, settings, {}, {}, stash_buffer, frozenset())
                     )
                 case other:
                     stash_buffer.stash(other)
@@ -105,7 +104,6 @@ def _wait_for_start(
 
 
 def _active(
-    ctx: ActorContext[_Command],
     deliver_to: ActorRef[ConsumerController.Delivery[Any]],
     settings: ShardingConsumerController.Settings,
     # ProducerController -> producerId
@@ -164,7 +162,6 @@ def _active(
                 if c is not None:
                     c.tell(seq_msg)
                     return _active(
-                        ctx,
                         deliver_to,
                         settings,
                         updated_producer_controllers(),
@@ -183,7 +180,6 @@ def _active(
                 cc.tell(ConsumerController.Start(deliver_to))
                 cc.tell(seq_msg)
                 return _active(
-                    ctx,
                     deliver_to,
                     settings,
                     updated_producer_controllers(),
@@ -212,7 +208,6 @@ def _active(
                         cc.tell(ConsumerController.DeliverThenStop())
                         new_stopping = stopping | {producer_id}
                     return _active(
-                        ctx,
                         deliver_to,
                         settings,
                         new_controllers,
@@ -231,7 +226,6 @@ def _active(
                         # the producerId's messages that waited for it to stop
                         return stash_buffer.unstash_all(
                             _active(
-                                ctx,
                                 deliver_to,
                                 settings,
                                 producer_controllers,

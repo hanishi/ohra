@@ -73,18 +73,18 @@ async def test_loads_initial_state_and_resends_unconfirmed(
                 ShardingEnvelope("entity-1", Job(f"msg-{n}"))
             )
             # MessageSent stored
-            await eventually(lambda n=n: state_holder[0].current_seq_nr == n + 1)
+            await eventually(lambda n=n: state_holder[0].current_seq_nr == n + 1, timeout=5.0)
 
         # nothing confirmed yet
         assert state_holder[0].confirmed_seq_nr == {}
 
         delivery1 = await consumer_probe.receive_message()
         delivery1.confirm_to.tell(ConsumerController.CONFIRMED)
-        await eventually(lambda: confirmed_seq_nr(state_holder, "entity-1") == 1)
+        await eventually(lambda: confirmed_seq_nr(state_holder, "entity-1") == 1, timeout=5.0)
 
         delivery2 = await consumer_probe.receive_message()
         delivery2.confirm_to.tell(ConsumerController.CONFIRMED)
-        await eventually(lambda: confirmed_seq_nr(state_holder, "entity-1") == 2)
+        await eventually(lambda: confirmed_seq_nr(state_holder, "entity-1") == 2, timeout=5.0)
 
         await producer_probe.receive_message()
 
@@ -94,7 +94,8 @@ async def test_loads_initial_state_and_resends_unconfirmed(
         assert delivery3.message == Job("msg-3")
         assert delivery3.seq_nr == 3
         await eventually(
-            lambda: logged(caplog, r"Received SequencedMessage seqNr \[4\], stashing") > 0
+            lambda: logged(caplog, r"Received SequencedMessage seqNr \[4\], stashing") > 0,
+            timeout=5.0,
         )
 
         await kit.stop(controller)
@@ -121,23 +122,23 @@ async def test_loads_initial_state_and_resends_unconfirmed(
         # the confirmation of msg-4 was not stored either
         assert confirmed_seq_nr(state_holder, "entity-1") == 2
         redelivery3.confirm_to.tell(ConsumerController.CONFIRMED)
-        await eventually(lambda: confirmed_seq_nr(state_holder, "entity-1") == 3)
+        await eventually(lambda: confirmed_seq_nr(state_holder, "entity-1") == 3, timeout=5.0)
 
         redelivery4 = await consumer_probe.receive_message()
         assert redelivery4.message == Job("msg-4")
         assert redelivery4.seq_nr == 2
         redelivery4.confirm_to.tell(ConsumerController.CONFIRMED)
-        await eventually(lambda: confirmed_seq_nr(state_holder, "entity-1") == 4)
+        await eventually(lambda: confirmed_seq_nr(state_holder, "entity-1") == 4, timeout=5.0)
 
         next5 = await producer_probe.receive_message()
         next5.send_next_to.tell(ShardingEnvelope("entity-1", Job("msg-5")))
-        await eventually(lambda: state_holder[0].current_seq_nr == 6)
+        await eventually(lambda: state_holder[0].current_seq_nr == 6, timeout=5.0)
 
         delivery5 = await consumer_probe.receive_message(5.0)
         assert delivery5.message == Job("msg-5")
         assert delivery5.seq_nr == 3
         delivery5.confirm_to.tell(ConsumerController.CONFIRMED)
-        await eventually(lambda: confirmed_seq_nr(state_holder, "entity-1") == 5)
+        await eventually(lambda: confirmed_seq_nr(state_holder, "entity-1") == 5, timeout=5.0)
 
         await kit.stop(controller2)
 

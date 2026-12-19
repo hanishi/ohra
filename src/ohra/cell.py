@@ -24,7 +24,9 @@ from .behavior import (
     UNHANDLED,
     POISON_PILL,
     Behavior,
+    BehaviorInterceptor,
     Holding,
+    Intercepted,
     MaybeAwaitable,
     Receive,
     Setup,
@@ -171,6 +173,64 @@ class _Supervisor[T](Behavior[T]):
     attempt: int = 0
     stash: deque[Any] | None = None
     token: object = field(default_factory=object)
+
+
+@dataclass(frozen=True, eq=False, slots=True)
+class _Interceptor[O, I](Behavior[O]):
+    """Pekko's InterceptorImpl: an interceptor and the started behavior it wraps. Created when an
+    Intercepted template starts, and again, with the new inner, each time the inner changes."""
+
+    interceptor: BehaviorInterceptor[O, I]
+    inner: Behavior[I]
+
+
+@dataclass(frozen=True, slots=True)
+class _Target:
+    """Pekko's PreStartTarget, ReceiveTarget and SignalTarget on ``inner``: the cell's own start,
+    receive and signal. They return ``SAME`` and ``UNHANDLED`` as the inner behavior did."""
+
+    cell: ActorCell[Any]
+    inner: Behavior[Any]
+    signal: bool = False
+
+    async def start(self, ctx: ActorContext[Any], /) -> Behavior[Any]:
+        return await self.cell._start(self.inner)  # pyright: ignore[reportPrivateUsage]
+
+    async def __call__(self, ctx: ActorContext[Any], item: Any, /) -> Behavior[Any]:
+        if self.signal:
+            return await self.cell._on_signal(self.inner, item)  # pyright: ignore[reportPrivateUsage]
+        return await self.cell._receive(self.inner, item)  # pyright: ignore[reportPrivateUsage]
+
+
+def _internal(item: object) -> bool:
+    """ohra's own traffic, which no interceptor sees: a store's answers, the poison pill to a
+    Holding, and the backoff signals for a supervisor further in."""
+    return (
+        isinstance(item, (StoreAnswer, _BackoffRestart, _ResetRestartCount)) or item is POISON_PILL
+    )
+
+
+def _in_stack(b: Behavior[Any] | None, interceptor: BehaviorInterceptor[Any, Any]) -> bool:
+    """Pekko's ``Behavior.existsInStack`` for an interceptor ``is_same`` as ``interceptor``,
+    through interceptors and supervisors (Pekko's supervisor is an interceptor)."""
+    while True:
+        if isinstance(b, _Interceptor):
+            w = cast(_Interceptor[Any, Any], b)
+            if interceptor.is_same(w.interceptor):
+                return True
+            b = w.inner
+        elif isinstance(b, _Supervisor):
+            b = b.inner
+        else:
+            return False
+
+
+def _wrap[O, I](interceptor: BehaviorInterceptor[O, I], started: Behavior[I]) -> Behavior[O]:
+    """Pekko's ``InterceptorImpl.deduplicate`` on a started behavior: a stopped one unwraps, and
+    one with the same interceptor further in is not wrapped again."""
+    if isinstance(started, Stopped) or _in_stack(started, interceptor):
+        return cast(Behavior[O], started)
+    return _Interceptor(interceptor, started)
 
 
 # --- timers -------------------------------------------------------------------------
@@ -803,6 +863,13 @@ class ActorCell[T]:
                 b = await self._unstash(await self._start(b.behavior), b)
             elif isinstance(b, Supervised):
                 return await self._start_supervised(b)
+            elif isinstance(b, Intercepted):
+                # Pekko's InterceptorImpl.preStart: around_start, then start and deduplicate
+                t = cast(Intercepted[T, Any], b)
+                i = t.factory()
+                return _wrap(
+                    i, await self._start(await i.around_start(self.ctx, _Target(self, t.inner)))
+                )
             elif b is SAME or b is UNHANDLED:
                 raise ValueError(f"{b!r} is not allowed as an initial behavior")
             else:
@@ -924,34 +991,78 @@ class ActorCell[T]:
                 self.system.dead_letter(_sent(msg if wrap is None else wrap(msg)), self.ref)
 
     async def _deliver(self, b: Behavior[T], msg: Any) -> Behavior[T]:
+        """``msg`` to ``b``, the outermost behavior: an unhandled one is published here, once,
+        as it entered, whichever behavior in the stack declined it."""
+        nb = await self._receive(b, msg)
+        if nb is UNHANDLED:
+            self.system.unhandled(msg, self.ref)
+        return b if nb is SAME or nb is UNHANDLED else nb
+
+    async def _signal(self, b: Behavior[T], sig: Signal) -> Behavior[T]:
+        nb = await self._on_signal(b, sig)
+        return b if nb is SAME or nb is UNHANDLED else nb
+
+    async def _receive(self, b: Behavior[T], msg: Any) -> Behavior[T]:
+        """Pekko's ``Behavior.interpretMessage``: ``SAME``, ``UNHANDLED`` or the next behavior,
+        started."""
         if isinstance(b, _Supervisor):
             return await self._supervise(b, msg, is_signal=False)
+        if isinstance(b, _Interceptor):
+            w = cast(_Interceptor[T, Any], b)
+            cls = w.interceptor.intercept_message_class
+            if cls is not None and isinstance(msg, cls) and not _internal(msg):
+                nb = await w.interceptor.around_receive(self.ctx, msg, _Target(self, w.inner))
+            else:
+                nb = await self._receive(w.inner, msg)
+            return await self._intercepted(w, nb)
         if isinstance(b, Receive):
             r = b
             if isinstance(msg, StoreAnswer) and not isinstance(r, Holding):
-                return r  # a store answer for an earlier incarnation, which a restart replaced
+                return SAME  # a store answer for an earlier incarnation, which a restart replaced
             nb = await _call(r.on_message, self.ctx, msg)
-            if nb is UNHANDLED:
-                self.system.unhandled(msg, self.ref)
+            if nb is SAME or nb is UNHANDLED:
+                return nb
             return await self._canonicalize(nb, r)
         raise TypeError(f"cannot deliver to {b!r}")
 
-    async def _signal(self, b: Behavior[T], sig: Signal) -> Behavior[T]:
+    async def _on_signal(self, b: Behavior[T], sig: Signal) -> Behavior[T]:
+        """Pekko's ``Behavior.interpretSignal``: as ``_receive``, for a signal."""
         if isinstance(b, _Supervisor):
             return await self._supervise(b, sig, is_signal=True)
+        if isinstance(b, _Interceptor):
+            w = cast(_Interceptor[T, Any], b)
+            if _internal(sig):
+                return await self._intercepted(w, await self._on_signal(w.inner, sig))
+            target = _Target(self, w.inner, signal=True)
+            nb = await self._intercepted(
+                w, await w.interceptor.around_signal(self.ctx, sig, target)
+            )
+            if nb is UNHANDLED and isinstance(sig, Terminated):
+                raise DeathPactError(sig.ref)  # Pekko's interpretSignal checks at each level
+            return nb
         if isinstance(b, Receive):
             r = b
             if isinstance(sig, (_BackoffRestart, _ResetRestartCount)):
-                return r
+                return SAME
             if isinstance(r, Holding) and (sig is PostStop or sig is PreRestart):
                 if r.visible is not None:
                     await self._signal(r.visible, sig)
-                return r
+                return SAME
             nb = UNHANDLED if r.on_signal is None else await _call(r.on_signal, self.ctx, sig)
             if nb is UNHANDLED and isinstance(sig, Terminated):
                 raise DeathPactError(sig.ref)
+            if nb is SAME or nb is UNHANDLED:
+                return nb
             return await self._canonicalize(nb, r)
-        return b
+        return SAME
+
+    async def _intercepted(self, w: _Interceptor[T, Any], nb: Behavior[Any]) -> Behavior[T]:
+        """Pekko's ``InterceptorImpl.deduplicate``: ``SAME`` and ``UNHANDLED`` keep ``w``; the
+        rest is started and wrapped again."""
+        if nb is SAME or nb is UNHANDLED:
+            return nb
+        started = await self._canonicalize(nb, w.inner)
+        return w if started is w.inner else _wrap(w.interceptor, started)
 
     async def _supervise(self, sup: _Supervisor[T], item: Any, is_signal: bool) -> Behavior[T]:
         if isinstance(item, _BackoffRestart) and item.token is sup.token:
@@ -970,15 +1081,17 @@ class ActorCell[T]:
             return sup
         try:
             if is_signal:
-                nb = await self._signal(sup.inner, item)
+                nb = await self._on_signal(sup.inner, item)
             else:
-                nb = await self._deliver(sup.inner, item)
+                nb = await self._receive(sup.inner, item)
         except sup.template.exc_type as e:
             if item is PostStop or item is PreRestart:
                 raise
             # a failing recovery is a failing start, as when recover's load ran in a setup
             starting = isinstance(sup.inner, Holding) and sup.inner.held.recovery_failed
             return await self._on_failure(sup, e, during_start=starting)
+        if nb is SAME or nb is UNHANDLED:
+            return nb
         return _rewrap(sup, nb)
 
     async def _on_failure(

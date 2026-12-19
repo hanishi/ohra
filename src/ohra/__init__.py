@@ -1,6 +1,17 @@
 """Apache Pekko Typed semantics on asyncio."""
 
-from .behavior import Behavior, Behaviors, Receive, StashBuffer, StashOverflowError
+from .behavior import (
+    Behavior,
+    BehaviorInterceptor,
+    Behaviors,
+    BehaviorSignalInterceptor,
+    PreStartTarget,
+    Receive,
+    ReceiveTarget,
+    SignalTarget,
+    StashBuffer,
+    StashOverflowError,
+)
 from .cell import TimerScheduler
 from .cluster.core import (
     Cluster,
@@ -259,6 +270,8 @@ __all__ = [
     "GracefulShutdownQuarantinedEvent",
     "AskTimeoutError",
     "Behavior",
+    "BehaviorInterceptor",
+    "BehaviorSignalInterceptor",
     "Behaviors",
     "BufferOverflowError",
     "Cancellable",
@@ -365,6 +378,7 @@ __all__ = [
     "PoolRouter",
     "PostStop",
     "PreRestart",
+    "PreStartTarget",
     "ProducerController",
     "PubSub",
     "ReachabilityChanged",
@@ -373,6 +387,7 @@ __all__ = [
     "RoleLeaderChanged",
     "Reason",
     "Receive",
+    "ReceiveTarget",
     "Receptionist",
     "Register",
     "Registered",
@@ -410,6 +425,7 @@ __all__ = [
     "ShardingProducerController",
     "ShardingMessageExtractor",
     "Signal",
+    "SignalTarget",
     "SingletonActor",
     "Sink",
     "SinkQueue",

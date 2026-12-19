@@ -319,33 +319,45 @@ def _close(awaitable: Awaitable[Any]) -> None:
         awaitable.cancel()  # a failed one: marks its exception retrieved
 
 
+def _uncovered(b: Behavior[Any] | None) -> Behavior[Any] | None:
+    """``b`` under any interceptors around it. Supervision and persistence look through them:
+    a Holding or a backoff under an interceptor works as it does without one."""
+    while isinstance(b, _Interceptor):
+        b = cast(_Interceptor[Any, Any], b).inner
+    return b
+
+
 def _held_by(b: Behavior[Any] | None) -> Holding[Any] | None:
-    """The Holding under any supervisors, if the behavior is waiting on a store."""
+    """The Holding under any supervisors and interceptors, if the behavior is waiting on a
+    store."""
+    b = _uncovered(b)
     while isinstance(b, _Supervisor):
-        b = b.inner
+        b = _uncovered(b.inner)
     return b if isinstance(b, Holding) else None
 
 
 def _rewrap[T](sup: _Supervisor[T], b: Behavior[T]) -> Behavior[T]:
     """``b`` under ``sup``, as Pekko's InterceptorImpl.deduplicate: if ``b`` already has a
-    supervisor for the same exception type, that one replaces ``sup``, with fresh counts."""
+    supervisor for the same exception type, that one replaces ``sup``, with fresh counts. The
+    search goes through interceptors, as Pekko's goes through its interceptor stack."""
     if isinstance(b, Stopped):
         return b
-    inner: Behavior[T] | None = b
+    inner = _uncovered(b)
     while isinstance(inner, _Supervisor):
         if inner.template.exc_type is sup.template.exc_type:
             return b
-        inner = inner.inner
+        inner = _uncovered(inner.inner)
     sup.inner = b
     return sup
 
 
 def _backing_off(b: Behavior[Any] | None) -> _Supervisor[Any] | None:
     """The supervisor waiting out a backoff, if any: it stashes what arrives until the restart."""
+    b = _uncovered(b)
     while isinstance(b, _Supervisor):
         if b.inner is None:
             return b
-        b = b.inner
+        b = _uncovered(b.inner)
     return None
 
 
@@ -1091,7 +1103,8 @@ class ActorCell[T]:
             if item is PostStop or item is PreRestart:
                 raise
             # a failing recovery is a failing start, as when recover's load ran in a setup
-            starting = isinstance(sup.inner, Holding) and sup.inner.held.recovery_failed
+            held = _uncovered(sup.inner)
+            starting = isinstance(held, Holding) and held.held.recovery_failed
             return await self._on_failure(sup, e, during_start=starting)
         if nb is SAME or nb is UNHANDLED:
             return nb
@@ -1106,7 +1119,7 @@ class ActorCell[T]:
             case Resume():
                 if during_start:
                     raise e
-                held = sup.inner
+                held = _uncovered(sup.inner)
                 if isinstance(held, Holding):
                     # carry on with the behavior built once the store answered, or, if the store
                     # call itself failed, the one from before it; it gets what came meanwhile
@@ -1116,7 +1129,8 @@ class ActorCell[T]:
                         raise e
                     back = Unstash(h.stash, resumed, tuple(h.signals), h.poisoned)
                     self.log.warning("resuming after %r", e)
-                    return _rewrap(sup, await self._unstash(resumed, back))
+                    resumed = await self._unstash(resumed, back)
+                    return _rewrap(sup, await self._reintercept(sup.inner, resumed))
                 self.log.warning("resuming after %r", e)
                 return sup
             case Stop():
@@ -1131,7 +1145,7 @@ class ActorCell[T]:
                     raise e
                 sup.restarts.append(now)
                 self.log.warning("restarting after %r", e)
-                held = sup.inner
+                held = _uncovered(sup.inner)
                 await self._pre_restart(sup)
                 if stop_children:
                     await self._stop_children()
@@ -1145,7 +1159,7 @@ class ActorCell[T]:
             case Backoff():
                 if 0 <= strategy.max_restarts <= sup.attempt:
                     raise e
-                held = sup.inner
+                held = _uncovered(sup.inner)
                 await self._pre_restart(sup)
                 await self._stop_children()
                 sup.inner = None
@@ -1162,6 +1176,14 @@ class ActorCell[T]:
                 return sup
             case _:
                 raise e
+
+    async def _reintercept(self, b: Behavior[T] | None, resumed: Behavior[Any]) -> Behavior[T]:
+        """``resumed`` in place of the Holding under ``b``'s interceptors, which wrap it again,
+        as each does a behavior its inner returned. They saw the held messages once already."""
+        if not isinstance(b, _Interceptor):
+            return cast(Behavior[T], resumed)
+        w = cast(_Interceptor[T, Any], b)
+        return await self._intercepted(w, await self._reintercept(w.inner, resumed))
 
     def _schedule_sys(self, key: object, delay: float, msg: Signal) -> None:
         """Send ``msg`` to this actor as a system message after ``delay``, in place of a pending

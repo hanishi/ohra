@@ -706,3 +706,65 @@ async def test_a_terminated_the_interceptor_leaves_unhandled_is_a_death_pact():
         probe: TestProbe[str] = testkit.create_test_probe()
         ref = testkit.spawn(Behaviors.intercept(DecliningSignals)(watcher))
         await probe.expect_terminated(ref)
+
+
+class Recording(BehaviorInterceptor[str, str]):
+    """Records each message it sees; every instance ``is_same`` as every other."""
+
+    def __init__(self, seen: list[str]) -> None:
+        self.seen = seen
+
+    async def around_receive(
+        self, ctx: ActorContext[str], msg: str, target: ReceiveTarget[str]
+    ) -> Behavior[str]:
+        self.seen.append(msg)
+        return await target(ctx, msg)
+
+    def is_same(self, other: BehaviorInterceptor[Any, Any]) -> bool:
+        return isinstance(other, Recording)
+
+
+async def test_the_same_interceptor_further_in_under_a_supervisor_replaces_the_outer_one():
+    seen: list[str] = []
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[str] = testkit.create_test_probe()
+
+        @Behaviors.receive_message
+        def recv(msg: str) -> Behavior[str]:
+            probe.ref.tell(msg)
+            return Behaviors.intercept(lambda: Recording(seen))(recv)
+
+        supervised = Behaviors.supervise(recv).on_failure(SupervisorStrategy.restart())
+        ref = testkit.spawn(Behaviors.intercept(lambda: Recording(seen))(supervised))
+        for m in "abc":
+            ref.tell(m)
+            await probe.expect_message(m)
+        assert seen == ["a", "b", "c"]  # as Pekko's deduplicate, which walks the supervisor
+
+
+async def test_the_same_interceptor_in_a_restarted_inner_replaces_the_outer_one():
+    seen: list[str] = []
+    starts = 0
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[str] = testkit.create_test_probe()
+
+        @Behaviors.receive_message
+        def recv(msg: str) -> Behavior[str]:
+            if msg == "boom":
+                raise ValueError(msg)
+            probe.ref.tell(msg)
+            return Behaviors.same
+
+        @Behaviors.setup
+        def inner(_ctx: ActorContext[str]) -> Behavior[str]:
+            nonlocal starts
+            starts += 1
+            # the restarted incarnation brings the same interceptor with it
+            return recv if starts == 1 else Behaviors.intercept(lambda: Recording(seen))(recv)
+
+        supervised = Behaviors.supervise(inner).on_failure(SupervisorStrategy.restart())
+        ref = testkit.spawn(Behaviors.intercept(lambda: Recording(seen))(supervised))
+        ref.tell("boom")
+        ref.tell("x")
+        await probe.expect_message("x")
+        assert seen == ["boom", "x"]

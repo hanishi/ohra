@@ -184,7 +184,7 @@ class _Interceptor[O, I](Behavior[O]):
     inner: Behavior[I]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, eq=False, slots=True)
 class _Target:
     """Pekko's PreStartTarget, ReceiveTarget and SignalTarget on ``inner``: the cell's own start,
     receive and signal. They return ``SAME`` and ``UNHANDLED`` as the inner behavior did."""
@@ -1058,11 +1058,14 @@ class ActorCell[T]:
 
     async def _intercepted(self, w: _Interceptor[T, Any], nb: Behavior[Any]) -> Behavior[T]:
         """Pekko's ``InterceptorImpl.deduplicate``: ``SAME`` and ``UNHANDLED`` keep ``w``; the
-        rest is started and wrapped again."""
+        rest is started and wrapped again. An unchanged inner is checked too: a supervisor in
+        it changes in place, and may hold the same interceptor now."""
         if nb is SAME or nb is UNHANDLED:
             return nb
         started = await self._canonicalize(nb, w.inner)
-        return w if started is w.inner else _wrap(w.interceptor, started)
+        if started is w.inner and not _in_stack(started, w.interceptor):
+            return w
+        return _wrap(w.interceptor, started)
 
     async def _supervise(self, sup: _Supervisor[T], item: Any, is_signal: bool) -> Behavior[T]:
         if isinstance(item, _BackoffRestart) and item.token is sup.token:

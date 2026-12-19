@@ -29,6 +29,7 @@ from .coordinator import (
 )
 from .region import _ExitingProgress, region_behavior  # pyright: ignore[reportPrivateUsage]
 from .remember_entities import DDataRememberEntitiesProvider
+from .delivery import ShardingConsumerController, ShardingProducerController
 from .message_extractor import (
     HashCodeMessageExtractor,
     HashCodeNoEnvelopeMessageExtractor,
@@ -110,6 +111,8 @@ __all__ = [
     "ShardedDaemonProcessSettings",
     "Sharding",
     "ShardingEnvelope",
+    "ShardingConsumerController",
+    "ShardingProducerController",
     "ShardingMessageExtractor",
     "StartEntity",
     "StopShards",

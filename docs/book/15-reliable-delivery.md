@@ -14,7 +14,7 @@ Two actors sit between the producer and the consumer. The producer sends to a **
 
 The consumer controller drives the flow. It tells the producer controller how many messages it may send, the **flow control window**, and asks for more as the consumer confirms them. The producer controller tells the producer each time it may send one more message, so a fast producer waits for a slow consumer instead of burying it. A lost message shows up as a gap in the numbers, or as silence, and the consumer controller asks for the missing messages again; duplicates are dropped by their numbers.
 
-As long as neither side crashes, every message is processed once, in the order it was sent. `ohra.delivery` is Apache Pekko's reliable delivery: point to point, one producer and one consumer, and [work pulling](#work-pulling), one producer and a changing pool of workers. Sharding is not ported yet.
+As long as neither side crashes, every message is processed once, in the order it was sent. `ohra.delivery` is Apache Pekko's reliable delivery: point to point, one producer and one consumer, [work pulling](#work-pulling), one producer and a changing pool of workers, and [sharding](#sharding), producers sending to sharded entities.
 
 ## A first example
 
@@ -156,15 +156,15 @@ async def test_every_number_is_processed_once_in_order(testkit: ActorTestKit):
         a, b = b, a + b
 ```
 
-`pytest examples/reliable_delivery` prints `4 passed`, with the durable queue's test [below](#a-durable-queue-on-a-store) and the [work-pulling example](#work-pulling)'s.
+`pytest examples/reliable_delivery` prints `5 passed`, with the durable queue's test [below](#a-durable-queue-on-a-store), the [work-pulling example](#work-pulling)'s and the [sharding example](#sharding)'s.
 
 > **Coming from Apache Pekko**
 >
-> - The API is actor-typed's `pekko.actor.typed.delivery` in snake_case: `ProducerController`, `ConsumerController`, `WorkPullingProducerController` and `DurableProducerQueue`, each with its messages nested in it, importable from `ohra` and `ohra.delivery`.
+> - The API is actor-typed's `pekko.actor.typed.delivery` in snake_case: `ProducerController`, `ConsumerController`, `WorkPullingProducerController` and `DurableProducerQueue`, each with its messages nested in it, importable from `ohra` and `ohra.delivery`. Cluster-sharding-typed's `ShardingProducerController` and `ShardingConsumerController` are importable from `ohra`, `ohra.cluster.sharding` and `ohra.cluster.sharding.delivery`.
 > - `EventSourcedProducerQueue[A](persistenceId)` is `DurableStateProducerQueue.apply(persistence_id, store)`: the same queue, with its state written to a durable-state store, as ohra has no event sourcing.
-> - `ProducerController[A](producerId, durableQueueBehavior = None)` is `ProducerController.apply(producer_id)`, `WorkPullingProducerController[A](producerId, workerServiceKey, durableQueueBehavior = None)` is `WorkPullingProducerController.apply(producer_id, worker_service_key)`, and `ConsumerController[A]()` is `ConsumerController.apply()`, each taking `A` from the annotation or the service key. `ConsumerController.Confirmed`, an object, is the value `ConsumerController.CONFIRMED`.
+> - `ProducerController[A](producerId, durableQueueBehavior = None)` is `ProducerController.apply(producer_id)`, `WorkPullingProducerController[A](producerId, workerServiceKey, durableQueueBehavior = None)` is `WorkPullingProducerController.apply(producer_id, worker_service_key)`, and `ConsumerController[A]()` is `ConsumerController.apply()`, each taking `A` from the annotation or the service key. `ShardingProducerController[A](producerId, region, durableQueueBehavior = None)` is `ShardingProducerController.apply(producer_id, region)`, and `ShardingConsumerController(start => behavior)` is `ShardingConsumerController.apply(lambda start: behavior)`, and `ShardingConsumerController.withSettings(settings)(f)` is `apply(f, settings)`. `ConsumerController.Confirmed`, an object, is the value `ConsumerController.CONFIRMED`.
 > - The settings are frozen dataclasses passed to `apply`, with durations in seconds, not `pekko.reliable-delivery` in the config.
-> - Point to point and work pulling are ported: there is no `ShardingProducerController` or `ShardingConsumerController` yet, and large messages are not chunked. [Appendix B](appendix-deviations.md) has the full list.
+> - Large messages are not chunked, and several Pekko defects are fixed, in work pulling and in sharding. [Appendix B](appendix-deviations.md) has the full list.
 
 ## How it works
 
@@ -651,6 +651,510 @@ The jobs cross nodes inside each worker's `SequencedMessage`, so their type must
 from ohra import WorkPullingProducerController
 
 settings = WorkPullingProducerController.Settings(buffer_size=100, internal_ask_timeout=10.0)
+```
+
+## Sharding
+
+Reliable delivery to [sharded](07-sharding.md) entities: a producer sends messages to any entity by its id, and each entity confirms the messages it has processed. The producer sends to a `ShardingProducerController`, and each entity is a `ShardingConsumerController` around the consumer. One sharding producer controller per node can send to every entity of a type, and nothing needs registering between the two sides.
+
+### The sharding picture
+
+The sharding producer controller spawns one child producer controller per entity, named by the entity id quoted as a shard quotes its entities' names. The child's messages go to the [region](07-sharding.md#how-it-works) on its node, each wrapped in a `ShardingEnvelope` with the entity id, and the region takes them to the entity wherever it runs. So each entity is point-to-point delivery, as above, and the sharding producer controller is the producer of all of them:
+
+```mermaid
+flowchart LR
+  P[producer] --> SPC[sharding producer controller]
+  SPC --> PC1[producer controller for entity-1]
+  SPC --> PC2[producer controller for entity-2]
+  PC1 --> R[(region)]
+  PC2 --> R
+  R --> E1[entity-1: sharding consumer controller] --> CC1[consumer controller] --> C1[consumer]
+  R --> E2[entity-2: sharding consumer controller] --> CC2[consumer controller] --> C2[consumer]
+```
+
+The entity's behavior is `ShardingConsumerController.apply(consumer_behavior)`. It spawns the consumer as its child `consumer`, from `consumer_behavior` given the ref to send `ConsumerController.Start` to, and for each producer controller that sends to it a consumer controller named `consumerController-` and the quoted producer id. The child producer controller's producer id is the sharding producer controller's, a dash and the entity id, so a sharding producer controller `todo-producer` sends to the entity `list-1` as the producer `todo-producer-list-1`, which is the `producer_id` of each `Delivery`. An entity takes messages from several sharding producer controllers, one consumer controller for each. The producer must be on its sharding producer controller's node, as with a producer controller, and the consumer is on its entity's.
+
+### A sharding example
+
+Pekko's `ShardingDocExample`, in [`examples/reliable_delivery/todo_list.py`](../../examples/reliable_delivery/todo_list.py): each todo list is an entity that saves its whole state to a database on every change, and confirms the update once the save has completed. A todo service sends the updates:
+
+```python
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from ohra import (
+    ActorContext,
+    ActorRef,
+    Behavior,
+    Behaviors,
+    Cluster,
+    ClusterSharding,
+    ConsumerController,
+    Done,
+    Entity,
+    EntityTypeKey,
+    Failure,
+    ShardingConsumerController,
+    ShardingProducerController,
+    Success,
+    Try,
+    remotable,
+)
+
+# the consumer
+
+
+@dataclass(frozen=True)
+class State:
+    tasks: tuple[str, ...]
+
+
+class DB(Protocol):
+    async def save(self, id: str, value: State) -> Done: ...
+    async def load(self, id: str) -> State: ...
+
+
+@remotable
+@dataclass(frozen=True)
+class AddTask:
+    item: str
+
+
+@remotable
+@dataclass(frozen=True)
+class CompleteTask:
+    item: str
+
+
+type TodoCommand = AddTask | CompleteTask
+
+
+@dataclass(frozen=True)
+class InitialState:
+    state: State
+
+
+@dataclass(frozen=True)
+class SaveSuccess:
+    confirm_to: ActorRef[ConsumerController.Confirmed]
+
+
+@dataclass(frozen=True)
+class DBError:
+    cause: Exception
+
+
+@dataclass(frozen=True)
+class CommandDelivery:
+    command: TodoCommand
+    confirm_to: ActorRef[ConsumerController.Confirmed]
+
+
+type TodoListMessage = InitialState | SaveSuccess | DBError | CommandDelivery
+
+
+def todo_list(
+    id: str, db: DB, consumer_controller: ActorRef[ConsumerController.Start[TodoCommand]]
+) -> Behavior[TodoListMessage]:
+    @Behaviors.setup
+    def setup(ctx: ActorContext[TodoListMessage]) -> Behavior[TodoListMessage]:
+        def adapt_load(result: Try[State]) -> TodoListMessage:
+            match result:
+                case Success(value):
+                    return InitialState(value)
+                case Failure(cause):
+                    return DBError(cause)
+
+        ctx.pipe_to_self(db.load(id), adapt_load)
+
+        @Behaviors.receive_message
+        def start(msg: TodoListMessage) -> Behavior[TodoListMessage]:
+            match msg:
+                case InitialState(state):
+
+                    def adapt_delivery(
+                        delivery: ConsumerController.Delivery[TodoCommand],
+                    ) -> TodoListMessage:
+                        return CommandDelivery(delivery.message, delivery.confirm_to)
+
+                    delivery_adapter = ctx.message_adapter(adapt_delivery)
+                    consumer_controller.tell(ConsumerController.Start(delivery_adapter))
+                    return active(ctx, id, db, state)
+                case DBError(cause):
+                    raise cause
+                case _:
+                    return Behaviors.unhandled
+
+        return start
+
+    return setup
+
+
+def active(
+    ctx: ActorContext[TodoListMessage], id: str, db: DB, state: State
+) -> Behavior[TodoListMessage]:
+    @Behaviors.receive_message
+    def on_message(msg: TodoListMessage) -> Behavior[TodoListMessage]:
+        match msg:
+            case CommandDelivery(AddTask(item), confirm_to):
+                new_state = State((*state.tasks, item))
+                save(ctx, id, db, new_state, confirm_to)
+                return active(ctx, id, db, new_state)
+            case CommandDelivery(CompleteTask(item), confirm_to):
+                new_state = State(tuple(task for task in state.tasks if task != item))
+                save(ctx, id, db, new_state, confirm_to)
+                return active(ctx, id, db, new_state)
+            case SaveSuccess(confirm_to):
+                confirm_to.tell(ConsumerController.CONFIRMED)
+                return Behaviors.same
+            case DBError(cause):
+                raise cause
+            case _:
+                return Behaviors.unhandled
+
+    return on_message
+
+
+def save(
+    ctx: ActorContext[TodoListMessage],
+    id: str,
+    db: DB,
+    new_state: State,
+    confirm_to: ActorRef[ConsumerController.Confirmed],
+) -> None:
+    def adapt(result: Try[Done]) -> TodoListMessage:
+        match result:
+            case Success():
+                return SaveSuccess(confirm_to)
+            case Failure(cause):
+                return DBError(cause)
+
+    ctx.pipe_to_self(db.save(id, new_state), adapt)
+
+
+# the producer
+
+
+@dataclass(frozen=True)
+class Accepted:
+    pass
+
+
+@dataclass(frozen=True)
+class Rejected:
+    pass
+
+
+@dataclass(frozen=True)
+class MaybeAccepted:
+    pass
+
+
+type Response = Accepted | Rejected | MaybeAccepted
+
+
+@dataclass(frozen=True)
+class UpdateTodo:
+    list_id: str
+    item: str
+    completed: bool
+    reply_to: ActorRef[Response]
+
+
+@dataclass(frozen=True)
+class WrappedRequestNext:
+    request_next: ShardingProducerController.RequestNext[TodoCommand]
+
+
+@dataclass(frozen=True)
+class Confirmed:
+    original_reply_to: ActorRef[Response]
+
+
+@dataclass(frozen=True)
+class TimedOut:
+    original_reply_to: ActorRef[Response]
+
+
+type TodoServiceCommand = UpdateTodo | WrappedRequestNext | Confirmed | TimedOut
+
+ASK_TIMEOUT = 5.0
+
+
+def todo_service(
+    producer_controller: ActorRef[ShardingProducerController.Command[TodoCommand]],
+) -> Behavior[TodoServiceCommand]:
+    @Behaviors.setup
+    def setup(ctx: ActorContext[TodoServiceCommand]) -> Behavior[TodoServiceCommand]:
+        request_next_adapter = ctx.message_adapter(WrappedRequestNext)
+        producer_controller.tell(ShardingProducerController.Start(request_next_adapter))
+
+        @Behaviors.receive_message
+        def start(msg: TodoServiceCommand) -> Behavior[TodoServiceCommand]:
+            match msg:
+                case WrappedRequestNext(next):
+                    return service_active(ctx, next)
+                case UpdateTodo(reply_to=reply_to):
+                    # not hooked up with the sharding producer controller yet
+                    reply_to.tell(Rejected())
+                    return Behaviors.same
+                case _:
+                    return Behaviors.unhandled
+
+        return start
+
+    return setup
+
+
+def service_active(
+    ctx: ActorContext[TodoServiceCommand],
+    request_next: ShardingProducerController.RequestNext[TodoCommand],
+) -> Behavior[TodoServiceCommand]:
+    @Behaviors.receive_message
+    def on_message(msg: TodoServiceCommand) -> Behavior[TodoServiceCommand]:
+        match msg:
+            case WrappedRequestNext(next):
+                return service_active(ctx, next)
+            case UpdateTodo(list_id, item, completed, reply_to):
+                if request_next.buffered_for_entities_without_demand.get(list_id, 0) >= 100:
+                    reply_to.tell(Rejected())
+                else:
+                    request_msg: TodoCommand = CompleteTask(item) if completed else AddTask(item)
+
+                    def adapt(result: Try[Done]) -> TodoServiceCommand:
+                        match result:
+                            case Success():
+                                return Confirmed(reply_to)
+                            case Failure():
+                                return TimedOut(reply_to)
+
+                    ctx.ask(
+                        request_next.ask_next_to,
+                        lambda ask_reply_to: ShardingProducerController.MessageWithConfirmation(
+                            list_id, request_msg, ask_reply_to
+                        ),
+                        adapt,
+                        ASK_TIMEOUT,
+                    )
+                return Behaviors.same
+            case Confirmed(original_reply_to):
+                original_reply_to.tell(Accepted())
+                return Behaviors.same
+            case TimedOut(original_reply_to):
+                original_reply_to.tell(MaybeAccepted())
+                return Behaviors.same
+
+    return on_message
+
+
+# initialized with sharding, from the guardian
+
+TYPE_KEY = EntityTypeKey[ConsumerController.SequencedMessage[TodoCommand]]("todo")
+
+
+def init(ctx: ActorContext[Any], db: DB) -> ActorRef[TodoServiceCommand]:
+    system = ctx.system
+
+    region = ClusterSharding(system).init(
+        Entity(
+            TYPE_KEY,
+            lambda entity_context: ShardingConsumerController.apply(
+                lambda start: todo_list(entity_context.entity_id, db, start)
+            ),
+        )
+    )
+
+    self_address = Cluster(system).self_member.address
+    producer_id = f"todo-producer-{self_address.host}:{self_address.port}"
+
+    producer_controller: ActorRef[ShardingProducerController.Command[TodoCommand]] = ctx.spawn(
+        ShardingProducerController.apply(producer_id, region), "producerController"
+    )
+
+    return ctx.spawn(todo_service(producer_controller), "producer")
+```
+
+- **The entity loads its state first.** `todo_list` sends the consumer controller its `Start` only once the database has answered, so the updates wait in the `ShardingConsumerController`, up to its `buffer_size`, until then. Each update is saved, and confirmed on `SaveSuccess`: the next update comes only after that, so saves never overlap. A database error fails the entity.
+- **The service asks.** For each `UpdateTodo`, `todo_service` asks `ask_next_to` with `MessageWithConfirmation(list_id, message, reply_to)`, and answers `Accepted` on the `Done`, which comes once the list has confirmed the update, or `MaybeAccepted` if the ask times out first. It answers `Rejected` before its first `RequestNext`, and when 100 updates are buffered for that list.
+- **`init` runs in the guardian.** The entity type's key is for `ConsumerController.SequencedMessage[TodoCommand]`, which is what the region carries. The producer id has the node's address in it, so that each node's sharding producer controller is a producer of its own.
+- **The updates are `@remotable`,** since they cross nodes inside `SequencedMessage` when a list lives on another node.
+
+The test, [`test_todo_list.py`](../../examples/reliable_delivery/test_todo_list.py), runs it on a one-node cluster with a database in memory, and checks that each update is saved once, in order, and accepted:
+
+```python
+from typing import Any
+
+from todo_list import (
+    DB,
+    Accepted,
+    Response,
+    State,
+    TodoServiceCommand,
+    UpdateTodo,
+    init,
+)
+from ohra import (
+    DONE,
+    ActorContext,
+    ActorRef,
+    Behavior,
+    Behaviors,
+    Cluster,
+    ClusterSettings,
+    Done,
+    Join,
+)
+from ohra.testkit import MultiNodeConfig, MultiNodeSpec, TestProbe, multi_node_spec
+
+config = MultiNodeConfig()
+config.role("node")
+config.common_config(cluster=ClusterSettings())
+
+
+class InMemoryDB(DB):
+    """Pekko's ``DB``, faked: every state saved, per list."""
+
+    def __init__(self) -> None:
+        self.saved: dict[str, list[State]] = {}
+
+    async def save(self, id: str, value: State) -> Done:
+        self.saved.setdefault(id, []).append(value)
+        return DONE
+
+    async def load(self, id: str) -> State:
+        states = self.saved.get(id)
+        return states[-1] if states else State(())
+
+
+@multi_node_spec(config)
+async def test_every_update_is_saved_once_and_accepted(spec: MultiNodeSpec):
+    Cluster(spec.system).manager.tell(Join(Cluster(spec.system).self_address))
+    db = InMemoryDB()
+
+    services: TestProbe[ActorRef[TodoServiceCommand]] = spec.create_test_probe()
+
+    @Behaviors.setup
+    def guardian(ctx: ActorContext[Any]) -> Behavior[Any]:
+        services.ref.tell(init(ctx, db))
+        return Behaviors.empty
+
+    spec.spawn(guardian)
+    service = await services.receive_message()
+
+    async def update(list_id: str, item: str, completed: bool = False) -> Response:
+        reply: TestProbe[Response] = spec.create_test_probe()
+        service.tell(UpdateTodo(list_id, item, completed, reply.ref))
+        return await reply.receive_message(10.0)
+
+    # Rejected until the service has its first RequestNext
+    async def first_update_accepted() -> None:
+        assert await update("list-1", "milk") == Accepted()
+
+    await spec.await_assert(first_update_accepted)
+    assert await update("list-2", "bread") == Accepted()
+    assert await update("list-1", "eggs") == Accepted()
+    assert await update("list-1", "milk", completed=True) == Accepted()
+
+    assert db.saved == {
+        "list-1": [State(("milk",)), State(("milk", "eggs")), State(("eggs",))],
+        "list-2": [State(("bread",))],
+    }
+```
+
+### Demand per entity
+
+`ShardingProducerController.RequestNext(send_next_to, ask_next_to, entities_with_demand, buffered_for_entities_without_demand)` comes each time the producer may send one more message, a `ShardingEnvelope(entity_id, message)` to `send_next_to`. It may go to any entity. A message to one of `entities_with_demand` is sent at once. One to any other entity, a new one included, is buffered in the sharding producer controller until that entity's producer controller asks for it, and `buffered_for_entities_without_demand` counts the buffered messages per entity, so a producer can hold back from an entity that is slow. Up to `buffer_size` messages are buffered in all, and one more fails the sharding producer controller with `ValueError`. The buffer allows several messages for one `RequestNext`, but send one and wait for the next.
+
+A message to a new entity is followed by no `RequestNext` until the entity's producer controller has asked for it, a round trip to the entity. A message buffered for an entity that already has one is followed by a `RequestNext` at once, showing the new count.
+
+`MessageWithConfirmation(entity_id, message, reply_to)`, sent to `ask_next_to`, is replied to with `Done` once the entity has confirmed it, or, with a durable queue, once it is stored. If the entity confirms only after `internal_ask_timeout`, the reply still comes, once the entity has been idle for the longer of `resend_first_unconfirmed_idle_timeout` and `internal_ask_timeout`, checked every half of `resend_first_unconfirmed_idle_timeout`.
+
+### When an entity stops
+
+An entity stops when it is passivated, when its shard is handed off, when its node leaves, or when it fails, and its consumer controllers stop with it. The unconfirmed messages stay with the entity's producer controller, on the producer's node, and are sent again, from the first, when the entity starts again, which the next message sent to it does. If none comes, the first unconfirmed message is sent again once the entity has been idle for `resend_first_unconfirmed_idle_timeout`, 10 seconds by default, and that starts it. The entity may have processed some of them before it stopped. The `ShardingConsumerController` stops when the consumer stops before sending `Start`, and after it when the `Start`'s `deliver_to` terminates.
+
+The entity also watches each producer controller that sends to it, on any node. When one terminates, the entity tells its consumer controller `DeliverThenStop`, so that it delivers what it has received and then stops. Messages from a new producer controller with the same producer id, after a producer restart for example, wait in the entity until the old consumer controller has stopped, and then go to a new one.
+
+### Cleanup and the idle resend
+
+An entity's producer controller with nothing unconfirmed or buffered, idle for `cleanup_unused_after`, 120 seconds by default, is stopped, checked every half of that; its entity sees it terminate and stops the consumer controller for it. A later message to the entity starts a new producer controller, whose first message the entity's new consumer controller follows from sequence number 1. While the old one is still stopping, the new one is named with `!1` after the quoted id.
+
+Every half of `resend_first_unconfirmed_idle_timeout`, each entity with unconfirmed messages and idle for that long has its first unconfirmed message sent again, which is how an entity that stopped gets its messages back when nothing new is sent to it. An entity counts as idle from the last message sent to it, or the last confirmation or demand from it. Idle time is measured on the system scheduler's clock, so [manual time](12-testing.md) drives it in tests.
+
+### The durable queue with sharding
+
+`ShardingProducerController.apply(producer_id, region, durable_queue_behavior)` takes the same durable queue as a producer controller, spawned as its child `durable!`, so that no entity's producer controller can take its name. One queue holds the messages for all the entities: each message is stored before it is sent, with its entity id as the confirmation qualifier, and so is each confirmation, so the queue holds one confirmed number per entity. The stores run one at a time, in order. Started again on the same queue, the sharding producer controller sends the unconfirmed messages again, each to its entity, before it asks the producer for new ones; they are not counted against `buffer_size`, but while they are buffered a message the producer sends to an entity without demand can find the buffer full. Some may have been processed already, when the crash came before their confirmation was stored: at least once.
+
+```python
+from todo_list import TodoCommand
+from ohra import (
+    ActorRef,
+    Behavior,
+    ConsumerController,
+    DurableProducerQueue,
+    DurableStateProducerQueue,
+    ShardingEnvelope,
+    ShardingProducerController,
+    SqliteStore,
+)
+
+
+def durable_producer_controller(
+    producer_id: str,
+    region: ActorRef[ShardingEnvelope[ConsumerController.SequencedMessage[TodoCommand]]],
+) -> Behavior[ShardingProducerController.Command[TodoCommand]]:
+    store = SqliteStore[DurableProducerQueue.State[TodoCommand]]("todo.db")
+    return ShardingProducerController.apply(
+        producer_id, region, DurableStateProducerQueue.apply(producer_id, store)
+    )
+```
+
+With a qualifier per entity, the queue's state has an entry for every entity the producer ever sent to, and `DurableStateProducerQueue` writes the whole state on every store. Its cleanup, [above](#a-durable-queue-on-a-store), keeps that bounded: an entity's entry goes once it has been unused for `cleanup_unused_after` and that entity has no unconfirmed message, whatever the other entities have. Pekko's queue keeps every entry while any entity has an unconfirmed message, which with many entities is nearly always ([appendix B](appendix-deviations.md)). [`tests/cluster/sharding/delivery/test_durable_sharding.py`](../../tests/cluster/sharding/delivery/test_durable_sharding.py) is Pekko's `DurableShardingSpec`.
+
+### Sharding delivery semantics
+
+As long as neither the producer nor the entity crashes, each entity gets the messages sent to it in the order they were sent to the sharding producer controller, without loss or duplicates. There is no order between messages to different entities. The unconfirmed messages are in the sharding producer controller's memory, so they are lost if the producer's process crashes, unless it has a durable queue, and then some may be delivered twice: at least once. An entity that stops, or whose shard moves, gets its unconfirmed messages again, and may have processed some of them already: at least once too.
+
+### Sharding across nodes
+
+The entities run wherever sharding puts them, and the messages cross nodes inside `ShardingEnvelope(entity_id, SequencedMessage)`, so their type must be `@remotable` ([chapter 4](04-remoting.md)). The confirmations come back to each entity's producer controller, and each entity watches its producer controllers across nodes. [`tests/cluster/sharding/delivery/test_sharding_delivery_cluster.py`](../../tests/cluster/sharding/delivery/test_sharding_delivery_cluster.py) runs the producer on one node and every entity on another, with a [role](07-sharding.md#roles), and shows the cases below.
+
+A message that is not `@remotable` does not fail the controllers, since the entity's producer controller only tells the region on its own node. It works while its entity lives on that node, so the failure can first show up after a rebalance, or once another node joins. When the entity is on another node, the region fails with `SerializationError` as it sends the message on, and is restarted, logged as `restarting after SerializationError(...)`. The restart reaches well beyond that entity:
+
+- **Every entity of the type on the producer's node.** A restart stops the region's shards, so their entities stop, lose what they held in memory, and start again with their next message, which brings their unconfirmed messages again.
+- **Every message the region was holding,** for any entity, while it waited for a shard's home, for a shard to start or for a hand-off, is dropped. Reliable delivery sends them again.
+- **Again on every resend.** The message stays unconfirmed, so it is never delivered and a `MessageWithConfirmation` gets no `Done`, and each resend of it fails the region again, for as long as it is unconfirmed: every second while it is the first message to its entity, when a later message to the entity shows the gap, and on the idle resend.
+
+The entity's later messages wait behind it for good. Entities on other nodes keep receiving theirs; those on the producer's node are stopped and started again each time. If it was the first message to a new entity, no `RequestNext` follows it, so the producer may wait for one that never comes.
+
+To recover, stop the sharding producer controller. Nothing sends the message again then, and the region stays up, but the unconfirmed messages of every entity are dropped with it. With a durable queue the message was stored before it was sent, so a sharding producer controller started again on the queue loads it and fails the region again, until the message's type is `@remotable`.
+
+### Sharding settings
+
+`ShardingProducerController.Settings`, with Pekko's defaults:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `buffer_size` | `1000` | messages buffered for entities without demand, in all; one more fails the sharding producer controller |
+| `internal_ask_timeout` | `60.0` | seconds a message sent to an entity may wait for its confirmation before the timeout is logged; the message stays unconfirmed |
+| `cleanup_unused_after` | `120.0` | seconds an entity's producer controller may be idle, with nothing unconfirmed or buffered, before it is stopped |
+| `resend_first_unconfirmed_idle_timeout` | `10.0` | seconds an entity with unconfirmed messages may be idle before its first unconfirmed message is sent again |
+| `producer_controller_settings` | `ProducerController.Settings()` | the settings of each entity's producer controller, and of the durable queue's timeouts and retries |
+
+`ShardingConsumerController.Settings`, with Pekko's defaults:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `buffer_size` | `1000` | messages stashed until the consumer has sent `Start`; one more fails the entity. Messages waiting for a stopping consumer controller count too, and past it they are dropped and resent |
+| `consumer_controller_settings` | `ConsumerController.Settings()` | the settings of each consumer controller |
+
+`ShardingProducerController.apply(producer_id, region, durable_queue_behavior, settings)` and `ShardingConsumerController.apply(consumer_behavior, settings)` take them:
+
+```python
+from ohra import ShardingConsumerController, ShardingProducerController
+
+producer_settings = ShardingProducerController.Settings(buffer_size=100, cleanup_unused_after=60.0)
+consumer_settings = ShardingConsumerController.Settings(buffer_size=100)
 ```
 
 ---

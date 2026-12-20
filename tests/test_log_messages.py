@@ -127,6 +127,7 @@ async def test_a_message_that_is_not_logged_is_never_formatted(
     opts: LogOptions, caplog: pytest.LogCaptureFixture
 ):
     caplog.set_level(logging.WARNING, logger="ohra.test.quiet")
+    caplog.set_level(logging.DEBUG, logger=DEFAULT_LOGGER)
     Loud.formatted = 0
     async with ActorTestKit() as testkit:
         probe: TestProbe[object] = testkit.create_test_probe()

@@ -28,7 +28,7 @@ from .ref import ActorRef
 from .remote.remoting import tell_or_drop
 from .signals import Signal
 
-_log = logging.getLogger(__name__)
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +75,7 @@ class LogMessagesInterceptor[T](BehaviorInterceptor[T, T]):
         return await target(ctx, signal)
 
     def _log(self, template: str, message_or_signal: object, ctx: ActorContext[T]) -> None:
-        logger = self.opts.logger or _log
+        logger = self.opts.logger or _logger
         # the message is formatted only if the record is made and handled
         if self.opts.enabled and logger.isEnabledFor(self.opts.level):
             logger.log(self.opts.level, template, ctx.self.path, message_or_signal)

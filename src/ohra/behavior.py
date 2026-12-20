@@ -21,8 +21,10 @@ if TYPE_CHECKING:
     from .persistence import Store, _Persister  # pyright: ignore[reportPrivateUsage]
     from .cell import TimerScheduler
     from .context import ActorContext
+    from .ref import ActorRef
 
 type MaybeAwaitable[X] = X | Awaitable[X]
+type InterceptMessageClass = type | UnionType | TypeAliasType | tuple[type, ...] | None
 
 
 class Behavior[T]:
@@ -230,7 +232,7 @@ class BehaviorInterceptor[O, I](ABC):
     classes; the runtime resolves it once, when it makes the interceptor. None intercepts no
     messages."""
 
-    intercept_message_class: type | UnionType | TypeAliasType | tuple[type, ...] | None = object
+    intercept_message_class: InterceptMessageClass = object
 
     async def around_start(self, ctx: ActorContext[O], target: PreStartTarget[I]) -> Behavior[I]:
         """Intercept the actor's start; ``await target.start(ctx)`` starts the inner behavior.
@@ -359,6 +361,34 @@ class Behaviors:
             return Intercepted(factory, behavior)
 
         return wrap
+
+    @staticmethod
+    def monitor[T](
+        monitor: ActorRef[T], behavior: Behavior[T], message_class: InterceptMessageClass = object
+    ) -> Behavior[T]:
+        """Tell ``monitor`` a copy of each message, of ``message_class``, before ``behavior``
+        gets it. One monitor per ref stays in a behavior stack."""
+        from .interceptors import MonitorInterceptor
+
+        return Behaviors.intercept(lambda: MonitorInterceptor(monitor, message_class))(behavior)
+
+    @staticmethod
+    def transform_messages[O, I](
+        behavior: Behavior[I],
+        matcher: Callable[[O], I | None],
+        message_class: InterceptMessageClass = object,
+    ) -> Behavior[O]:
+        """Accept ``O`` messages, of ``message_class``, as ``behavior``'s ``I`` ones:
+        ``matcher`` turns each into an ``I``, or returns None to leave it unhandled. Others go
+        to ``behavior`` untouched. Only one matcher may be in a behavior stack: the same
+        matcher again, as from a recursive behavior, collapses into one, and a different one
+        fails the actor with ``RuntimeError``."""
+        from .interceptors import TransformMessagesInterceptor
+
+        def make() -> BehaviorInterceptor[O, I]:
+            return TransformMessagesInterceptor(matcher, message_class)
+
+        return Behaviors.intercept(make)(behavior)
 
     @staticmethod
     def supervise[T](behavior: Behavior[T]) -> _SuperviseBuilder[T]:

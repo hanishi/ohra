@@ -7,10 +7,11 @@ Handlers may be plain functions or coroutines.
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import UnionType
 from typing import TYPE_CHECKING, Any, Protocol, TypeAliasType, final
 
@@ -21,8 +22,10 @@ if TYPE_CHECKING:
     from .persistence import Store, _Persister  # pyright: ignore[reportPrivateUsage]
     from .cell import TimerScheduler
     from .context import ActorContext
+    from .ref import ActorRef
 
 type MaybeAwaitable[X] = X | Awaitable[X]
+type InterceptMessageClass = type | UnionType | TypeAliasType | tuple[type, ...] | None
 
 
 class Behavior[T]:
@@ -230,7 +233,7 @@ class BehaviorInterceptor[O, I](ABC):
     classes; the runtime resolves it once, when it makes the interceptor. None intercepts no
     messages."""
 
-    intercept_message_class: type | UnionType | TypeAliasType | tuple[type, ...] | None = object
+    intercept_message_class: InterceptMessageClass = object
 
     async def around_start(self, ctx: ActorContext[O], target: PreStartTarget[I]) -> Behavior[I]:
         """Intercept the actor's start; ``await target.start(ctx)`` starts the inner behavior.
@@ -285,6 +288,27 @@ class Intercepted[O, I](Behavior[O]):
 
     factory: Callable[[], BehaviorInterceptor[O, I]]
     inner: Behavior[I]
+
+
+@dataclass(frozen=True, slots=True)
+class LogOptions:
+    """Pekko's LogOptions, for ``Behaviors.log_messages``: whether to log, the ``logging`` level
+    to log at, and the logger, None for ``ohra.interceptors``."""
+
+    enabled: bool = True
+    level: int = logging.DEBUG
+    logger: logging.Logger | None = None
+
+    def with_enabled(self, enabled: bool) -> LogOptions:
+        """User control whether messages are logged or not, such as from the application's
+        configuration."""
+        return replace(self, enabled=enabled)
+
+    def with_level(self, level: int) -> LogOptions:
+        return replace(self, level=level)
+
+    def with_logger(self, logger: logging.Logger) -> LogOptions:
+        return replace(self, logger=logger)
 
 
 class _SuperviseBuilder[T]:
@@ -359,6 +383,46 @@ class Behaviors:
             return Intercepted(factory, behavior)
 
         return wrap
+
+    @staticmethod
+    def monitor[T](
+        monitor: ActorRef[T], behavior: Behavior[T], message_class: InterceptMessageClass = object
+    ) -> Behavior[T]:
+        """Tell ``monitor`` each message, of ``message_class``, before ``behavior`` gets it.
+        One monitor per ref stays in a behavior stack."""
+        from .interceptors import MonitorInterceptor
+
+        return Behaviors.intercept(lambda: MonitorInterceptor(monitor, message_class))(behavior)
+
+    @staticmethod
+    def log_messages[T](behavior: Behavior[T], opts: LogOptions = LogOptions()) -> Behavior[T]:
+        """Log each message and signal to ``opts.logger``, at ``opts.level``, before
+        ``behavior`` gets it. One ``log_messages`` with equal options stays in a behavior
+        stack."""
+        from .interceptors import LogMessagesInterceptor
+
+        def make() -> BehaviorInterceptor[T, T]:
+            return LogMessagesInterceptor(opts)
+
+        return Behaviors.intercept(make)(behavior)
+
+    @staticmethod
+    def transform_messages[O, I](
+        behavior: Behavior[I],
+        matcher: Callable[[O], I | None],
+        message_class: InterceptMessageClass = object,
+    ) -> Behavior[O]:
+        """Accept ``O`` messages, of ``message_class``, as ``behavior``'s ``I`` ones:
+        ``matcher`` turns each into an ``I``, or returns None to leave it unhandled. Others go
+        to ``behavior`` untouched. Only one matcher may be in a behavior stack: the same
+        matcher again, as from a recursive behavior, collapses into one, and a different one
+        fails the actor with ``RuntimeError``."""
+        from .interceptors import TransformMessagesInterceptor
+
+        def make() -> BehaviorInterceptor[O, I]:
+            return TransformMessagesInterceptor(matcher, message_class)
+
+        return Behaviors.intercept(make)(behavior)
 
     @staticmethod
     def supervise[T](behavior: Behavior[T]) -> _SuperviseBuilder[T]:

@@ -71,6 +71,7 @@ npx --yes -p typescript@7.0.2 tsc --noEmit --strict --target es2022 --lib es2022
 
 `src/ohra/` is the core, Pekko's actor-typed module; subpackages follow Pekko's module split.
 - `behavior.py`: behavior values and the `Behaviors` factory.
+- `interceptors.py`: the interceptors of Pekko's `InterceptorImpl.scala`, internal, behind `Behaviors.monitor`, `Behaviors.transform_messages` and `Behaviors.log_messages`.
 - `cell.py`: the runtime, including the message loop, interpretation, supervision, and lifecycle. Most work happens here.
 - `context.py`: `ActorContext`, a thin facade over the cell.
 - `ref.py`, `patterns.py`, `routers.py`, `system.py`, `signals.py`, `supervision.py`, `mailbox.py`, `result.py`, `receptionist.py`, `persistence.py`, `coordinated_shutdown.py` (Pekko's phases, run by `terminate()`), `discovery.py` (Pekko's ServiceDiscovery API), `scheduler.py` (`system.scheduler`: timers, backoff delays and ask timeouts run on it), `eventstream.py` (`system.event_stream`: dead letters, unhandled and dropped messages are published on it).

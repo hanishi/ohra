@@ -363,6 +363,40 @@ tidy = Behaviors.intercept(DropBlank)(echo)
 
 A message that the interceptor or the behavior leaves unhandled is published once as `UnhandledMessage`, as it came in. A `Terminated` that an interceptor leaves unhandled fails the actor with `DeathPactError`, as a behavior's does. ohra's own traffic goes past every interceptor: a persisted actor's store answers, an `after_pending` stop, and the timers of a backoff. A stash that is replayed goes to the behavior given to `unstash_all`, below the interceptor, so the interceptor doesn't see those messages a second time.
 
+Three combinators are interceptors that come ready-made. This counter takes text, logs it, shows it to an audit actor, and counts what parses as a number:
+
+```python
+import logging
+
+from ohra import ActorRef, LogOptions
+
+
+def counter(n: int) -> Behavior[int]:
+    @Behaviors.receive_message
+    def on_message(delta: int) -> Behavior[int]:
+        print(n + delta)
+        return counter(n + delta)
+
+    return on_message
+
+
+def parse(text: str) -> int | None:
+    return int(text) if text.isdigit() else None  # None leaves the message unhandled
+
+
+def audited(audit: ActorRef[str]) -> Behavior[str]:
+    return Behaviors.log_messages(
+        Behaviors.monitor(audit, Behaviors.transform_messages(counter(0), parse)),
+        LogOptions().with_level(logging.INFO),
+    )
+```
+
+- **`Behaviors.monitor(ref, behavior)`** tells `ref` each message before the behavior gets it. A stack keeps one monitor per ref. `message_class` limits it to the messages of a class, as `intercept_message_class` does. When `ref` is on another node and a message cannot be sent there, because it isn't `@remotable`, the monitor logs and drops it, and the behavior still gets it.
+- **`Behaviors.transform_messages(behavior, matcher)`** turns a `Behavior[I]` into a `Behavior[O]`. `matcher` takes an `O` and returns an `I`, or None to leave the message unhandled. A stack keeps one matcher: the same function again, as when a behavior wraps itself in `transform_messages(..., parse)` on each message, collapses into one, and a different one fails the actor with `RuntimeError`. So pass a function defined once, such as `parse` here, and not a lambda made on each call. Give the matcher its types with a `def`, as here: pyright strict cannot tell what a bare lambda takes unless the result has a declared type, such as `Behavior[str]`.
+- **`Behaviors.log_messages(behavior, opts)`** logs each message and signal with the actor's path, as `actor [ohra://app/user] received message: 7`, before the behavior gets it. `LogOptions` picks the `logging` level, `DEBUG` by default, and the logger, `ohra.interceptors` by default, with `with_level` and `with_logger`. `with_enabled(False)` turns it off, from your configuration for example, and then no message is formatted. A stack keeps one `log_messages` with equal options.
+
+Each sees the messages as its place in the stack does. Sending `"7"`, `"x"` and `"5"` logs and monitors all three, as text, and `counter` prints `7` and `12`; `"x"` is published as `UnhandledMessage`. A monitor or `log_messages` outside a `supervise` sees a message that fails the behavior once, as it does when inside.
+
 ### Timers and stash
 
 `ctx.timers` is the actor's `TimerScheduler`. Starting a timer with a key already in use cancels the old one, and a message from a cancelled timer that already reached the mailbox is dropped. A `StashBuffer` holds messages for later; `buffer.unstash_all(behavior)` replays them before any new one. `buffer.unstash(behavior, n, wrap)` replays at most `n` from the head, each passed through `wrap` first (use `lambda m: m` for none), and leaves the rest stashed (on an empty buffer it behaves as `unstash_all` does); `buffer.foreach(f)` calls `f` on each stashed message, oldest first, and leaves them stashed; `buffer.clear()` drops them all. One `setup` is enough to wire timers, a stash and state:

@@ -1,8 +1,7 @@
 """Behaviors.intercept, BehaviorInterceptor and BehaviorSignalInterceptor.
 
 Ported from Apache Pekko's InterceptSpec (actor-typed-tests), but for "be possible to combine
-with transformMessages" and "be possible to combine with MDC", which come with those
-combinators. Narrowed:
+with MDC", which comes with ``with_mdc``. Narrowed:
 
 - A ``ClassTag`` is ``intercept_message_class``.
 - "be useful for implementing signal based PoisonPill" and "be possible to combine with
@@ -601,6 +600,21 @@ async def test_be_possible_to_combine_with_another_interceptor():
         await probe.expect_message("A")
         cast(ActorRef[Any], ref).tell(ExternalResponse("b"))
         await probe.expect_message("b")  # bypass ToUpper interceptor
+
+
+async def test_be_possible_to_combine_with_transform_messages():
+    def to_command(s: str) -> Command | None:
+        return Command(s.upper())
+
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[str] = testkit.create_test_probe()
+        ref = testkit.spawn(
+            Behaviors.transform_messages(multi_protocol(probe.ref), to_command, str)
+        )
+        ref.tell("a")
+        await probe.expect_message("A")
+        cast(ActorRef[Any], ref).tell(ExternalResponse("b"))
+        await probe.expect_message("b")  # bypass transform_messages interceptor
 
 
 async def test_be_possible_to_combine_with_poison_pill_interceptor():

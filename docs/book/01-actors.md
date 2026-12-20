@@ -329,6 +329,40 @@ The backoff delay doubles with each failure, from `min_backoff` up to `max_backo
 
 A handler may return `Behaviors.supervise(...)`, so a state function can wrap itself on every message: `def counter(n)` returning `Behaviors.supervise(...).on_failure(...)` for `counter(n + 1)`. When the returned behavior has a supervisor for the same `exc_type`, it replaces the current one, with fresh restart counts, so supervisors never pile up. Pekko deduplicates them the same way. The same rule applies when one supervisor wraps another directly: of two for the same `exc_type`, only the inner one stays.
 
+### Interceptors
+
+`Behaviors.intercept(factory)(behavior)` puts a `BehaviorInterceptor` in front of a behavior. The interceptor sees each message and signal before the behavior does. It can pass them on, change them, or keep them from the behavior. This one drops blank messages:
+
+```python
+from ohra import ActorContext, BehaviorInterceptor, ReceiveTarget
+
+
+class DropBlank(BehaviorInterceptor[str, str]):
+    async def around_receive(
+        self, ctx: ActorContext[str], msg: str, target: ReceiveTarget[str]
+    ) -> Behavior[str]:
+        if not msg.strip():
+            return Behaviors.same  # the behavior never sees it
+        return await target(ctx, msg)
+
+
+@Behaviors.receive_message
+def echo(msg: str) -> Behavior[str]:
+    print(msg)
+    return Behaviors.same
+
+
+tidy = Behaviors.intercept(DropBlank)(echo)
+```
+
+- **The methods.** `around_receive` takes each message, and `await target(ctx, msg)` passes it on and returns what the behavior returned. `around_signal` takes each signal, such as `PostStop`, and `around_start` takes the start, through `await target.start(ctx)`. Both pass everything on unless you override them. All three must be `async def` in your interceptor too, since the actor awaits them: a plain `def` fails the actor with "can't be used in 'await' expression" the first time it is called, and pyright reports the override as incompatible.
+- **The factory.** `factory` makes a new interceptor each time the behavior starts, a restart included. An interceptor may therefore keep state in its own fields, and it is the only part of a behavior that should.
+- **The message class.** `intercept_message_class` says which messages the interceptor takes. The default, `object`, takes them all. Set it to a class, a union such as `A | B`, a protocol alias such as `type Cmd = A | B`, or a tuple of classes, and every other message goes straight to the behavior. `None` takes no messages.
+- **`is_same`.** Two interceptors are the same if `is_same` says so, which by default means only the same object. A stack keeps one of the same: when a handler returns a behavior wrapped in an interceptor the same as one already around it, only one of the two stays. Override `is_same`, for example with an `isinstance` check, so that a state function that wraps itself on every message doesn't grow its stack. Supervisors are deduplicated the same way, and the two kinds of wrapper don't hide each other: the search for a duplicate goes through both.
+- **Signals only.** `BehaviorSignalInterceptor[I]` takes signals and never messages; you write `around_signal`.
+
+A message that the interceptor or the behavior leaves unhandled is published once as `UnhandledMessage`, as it came in. A `Terminated` that an interceptor leaves unhandled fails the actor with `DeathPactError`, as a behavior's does. ohra's own traffic goes past every interceptor: a persisted actor's store answers, an `after_pending` stop, and the timers of a backoff. A stash that is replayed goes to the behavior given to `unstash_all`, below the interceptor, so the interceptor doesn't see those messages a second time.
+
 ### Timers and stash
 
 `ctx.timers` is the actor's `TimerScheduler`. Starting a timer with a key already in use cancels the old one, and a message from a cancelled timer that already reached the mailbox is dropped. A `StashBuffer` holds messages for later; `buffer.unstash_all(behavior)` replays them before any new one. `buffer.unstash(behavior, n, wrap)` replays at most `n` from the head, each passed through `wrap` first (use `lambda m: m` for none), and leaves the rest stashed (on an empty buffer it behaves as `unstash_all` does); `buffer.foreach(f)` calls `f` on each stashed message, oldest first, and leaves them stashed; `buffer.clear()` drops them all. One `setup` is enough to wire timers, a stash and state:

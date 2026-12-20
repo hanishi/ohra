@@ -7,10 +7,12 @@ Handlers may be plain functions or coroutines.
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from types import UnionType
+from typing import TYPE_CHECKING, Any, Protocol, TypeAliasType, final
 
 from .signals import Signal
 from .supervision import SupervisorStrategy
@@ -197,6 +199,94 @@ class Supervised[T](Behavior[T]):
     exc_type: type[Exception] = Exception
 
 
+class PreStartTarget[T](Protocol):
+    """Pekko's ``BehaviorInterceptor.PreStartTarget``: ``await target.start(ctx)`` starts the
+    next behavior in the stack. Not for user extension."""
+
+    async def start(self, ctx: ActorContext[Any], /) -> Behavior[T]: ...
+
+
+class ReceiveTarget[T](Protocol):
+    """Pekko's ``BehaviorInterceptor.ReceiveTarget``: ``await target(ctx, msg)`` passes the
+    message on to the next behavior in the stack. Not for user extension."""
+
+    async def __call__(self, ctx: ActorContext[Any], msg: T, /) -> Behavior[T]: ...
+
+
+class SignalTarget[T](Protocol):
+    """Pekko's ``BehaviorInterceptor.SignalTarget``: ``await target(ctx, signal)`` passes the
+    signal on to the next behavior in the stack. Not for user extension."""
+
+    async def __call__(self, ctx: ActorContext[Any], signal: Signal, /) -> Behavior[T]: ...
+
+
+class BehaviorInterceptor[O, I](ABC):
+    """Pekko's BehaviorInterceptor: sees an inner ``Behavior[I]`` start and each message and
+    signal it gets, as a ``Behavior[O]``. Wrap a behavior with ``Behaviors.intercept``.
+
+    Only messages that are instances of ``intercept_message_class`` are intercepted (Pekko's
+    ``ClassTag``); others, such as a private protocol, go to the inner behavior untouched. It is
+    a class, a union (``A | B``), a ``type`` alias of one (``type Cmd = A | B``) or a tuple of
+    classes; the runtime resolves it once, when it makes the interceptor. None intercepts no
+    messages."""
+
+    intercept_message_class: type | UnionType | TypeAliasType | tuple[type, ...] | None = object
+
+    async def around_start(self, ctx: ActorContext[O], target: PreStartTarget[I]) -> Behavior[I]:
+        """Intercept the actor's start; ``await target.start(ctx)`` starts the inner behavior.
+        What it returns is the started behavior for the next message or signal."""
+        return await target.start(ctx)
+
+    @abstractmethod
+    async def around_receive(
+        self, ctx: ActorContext[O], msg: O, target: ReceiveTarget[I]
+    ) -> Behavior[I]:
+        """Intercept a message: pass it on with ``await target(ctx, msg)``, or return
+        ``Behaviors.same`` without calling the target to filter it out."""
+
+    async def around_signal(
+        self, ctx: ActorContext[O], signal: Signal, target: SignalTarget[I]
+    ) -> Behavior[I]:
+        """Intercept a signal: pass it on with ``await target(ctx, signal)``."""
+        return await target(ctx, signal)
+
+    def is_same(self, other: BehaviorInterceptor[Any, Any]) -> bool:
+        """True if ``other`` is logically this interceptor, so that only one of them stays in a
+        behavior stack and recursive behaviors do not grow it. Identity by default."""
+        return self is other
+
+
+class BehaviorSignalInterceptor[I](BehaviorInterceptor[I, I]):
+    """Pekko's BehaviorSignalInterceptor: intercepts signals only, never messages."""
+
+    intercept_message_class = None
+
+    @final
+    async def around_receive(
+        self, ctx: ActorContext[I], msg: I, target: ReceiveTarget[I]
+    ) -> Behavior[I]:
+        # by using None as intercept_message_class no messages will pass here
+        cls = type(self)
+        raise RuntimeError(
+            f"Unexpected message in {cls.__module__}.{cls.__qualname__}, it should only "
+            "intercept signals."
+        )
+
+    @abstractmethod
+    async def around_signal(
+        self, ctx: ActorContext[I], signal: Signal, target: SignalTarget[I]
+    ) -> Behavior[I]: ...
+
+
+@dataclass(frozen=True, eq=False, slots=True)
+class Intercepted[O, I](Behavior[O]):
+    """Template: the runtime makes an interceptor with ``factory`` each time it starts, as
+    Pekko's ``InterceptorImpl.apply``, and wraps the started ``inner`` with it."""
+
+    factory: Callable[[], BehaviorInterceptor[O, I]]
+    inner: Behavior[I]
+
+
 class _SuperviseBuilder[T]:
     __slots__ = ("_behavior",)
 
@@ -256,6 +346,19 @@ class Behaviors:
             return handler(msg)
 
         return Receive(on_message)
+
+    @staticmethod
+    def intercept[O, I](
+        factory: Callable[[], BehaviorInterceptor[O, I]],
+    ) -> Callable[[Behavior[I]], Behavior[O]]:
+        """Wrap a behavior with an interceptor: ``Behaviors.intercept(factory)(behavior)``.
+        ``factory`` makes the interceptor each time the behavior starts; an interceptor that
+        ``is_same`` as one already in the started stack is left out."""
+
+        def wrap(behavior: Behavior[I]) -> Behavior[O]:
+            return Intercepted(factory, behavior)
+
+        return wrap
 
     @staticmethod
     def supervise[T](behavior: Behavior[T]) -> _SuperviseBuilder[T]:

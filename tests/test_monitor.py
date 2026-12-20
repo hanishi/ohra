@@ -70,6 +70,20 @@ async def test_monitor_messages_once_per_ref_recursively():
 # --- ohra's ----------------------------------------------------------------------------------
 
 
+async def test_monitor_only_messages_of_the_message_class():
+    async with ActorTestKit() as testkit:
+        monitor: TestProbe[object] = testkit.create_test_probe()
+        inner: TestProbe[object] = testkit.create_test_probe()
+        beh = Behaviors.monitor(monitor.ref, Behaviors.monitor(inner.ref, Behaviors.ignore), str)
+        ref = testkit.spawn(beh)
+        ref.tell(1)
+        ref.tell("a")
+        await inner.expect_message(1)
+        await inner.expect_message("a")
+        await monitor.expect_message("a")
+        await monitor.expect_no_message(0.05)
+
+
 @pytest.mark.parametrize("outer", [True, False], ids=["monitor-outside", "monitor-inside"])
 async def test_a_message_that_fails_the_inner_is_monitored_once(outer: bool):
     async with ActorTestKit() as testkit:

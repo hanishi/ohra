@@ -2,6 +2,7 @@
 because reportUnnecessaryTypeIgnoreComment is an error: if typing regresses, pyright fails."""
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,6 +28,7 @@ from ohra import (
     GCounter,
     GCounterKey,
     GSet,
+    LogOptions,
     MailboxSelector,
     NumberOfProcesses,
     ORMap,
@@ -373,3 +375,21 @@ def sink_map_materialized_value_is_typed(system: ActorSystem[Any]) -> None:
     wrong: Sink[int, str] = seq.map_materialized_value(lambda f: ("seq", f))  # type: ignore[assignment]
     Source.single("one").run_with(tagged, system)  # type: ignore[arg-type]
     print(wrong)
+
+
+def combinators_are_typed(str_ref: ActorRef[str], int_ref: ActorRef[int]) -> None:
+    on_str: Behavior[str] = Behaviors.ignore
+
+    def to_str(n: int) -> str | None:
+        return str(n)
+
+    def to_bytes(n: int) -> bytes | None:
+        return bytes(n)
+
+    ints: Behavior[int] = Behaviors.transform_messages(on_str, to_str)
+    Behaviors.transform_messages(on_str, to_bytes)  # type: ignore[arg-type]
+    Behaviors.monitor(str_ref, on_str)
+    Behaviors.monitor(int_ref, on_str)  # type: ignore[arg-type]
+    Behaviors.log_messages(on_str, LogOptions().with_level(logging.INFO))
+    Behaviors.log_messages(LogOptions(), on_str)  # type: ignore[arg-type]
+    print(ints)

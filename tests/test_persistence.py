@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
@@ -42,12 +43,14 @@ from ohra import (  # noqa: E402
     ActorContext,
     ActorSystem,
     Behavior,
+    BehaviorInterceptor,
     Behaviors,
     ChildFailed,
     ClusterShardingSettings,
     Entity,
     EntityTypeKey,
     PassivationStrategySettings,
+    ReceiveTarget,
     Sharding,
     Signal,
     SupervisorStrategy,
@@ -957,10 +960,15 @@ class GatedFailingStore(GatedStore):
         await super().save(persistence_id, state, revision)
 
 
-async def test_an_after_pending_stop_survives_a_failed_write_under_backoff():
+@pytest.mark.parametrize(
+    "strategy",
+    [SupervisorStrategy.restart(), SupervisorStrategy.restart_with_backoff(0.01, 0.01, 0)],
+    ids=["restart", "backoff"],
+)
+async def test_an_after_pending_stop_survives_a_failed_write(strategy: SupervisorStrategy):
     store, log, events = GatedFailingStore(), [], []
     supervised = Behaviors.supervise(counter(store, log).recover("c", empty=0)).on_failure(
-        SupervisorStrategy.restart_with_backoff(0.01, 0.01, 0)
+        strategy
     )
     async with ActorTestKit() as testkit:
         probe: TestProbe[int] = testkit.create_test_probe()
@@ -969,7 +977,7 @@ async def test_an_after_pending_stop_survives_a_failed_write_under_backoff():
         await eventually(lambda: store.events == ["saving"])
         parent.tell(Add(2, probe.ref))  # stashed behind the write
         parent.tell(StopChild())  # reaches the write in flight
-        store.gate.set()  # the write fails: a backoff restart replays Add(2), then the stop
+        store.gate.set()  # the write fails: the restart replays Add(2), then the stop
         assert await probe.receive_message() == 2
         await eventually(lambda: events == ["terminated"])
     assert store.states["c"] == (2, 1)
@@ -1233,3 +1241,60 @@ async def test_resume_after_a_replayed_command_fails_keeps_the_committed_state()
         store.gate.set()
         assert await probe.receive_messages(2) == [1, 3]
     assert store.states["c"] == (3, 2)
+
+
+class FailOutside(BehaviorInterceptor[Any, Any]):
+    async def around_receive(
+        self, ctx: ActorContext[Any], msg: Any, target: ReceiveTarget[Any]
+    ) -> Behavior[Any]:
+        if isinstance(msg, Boom):
+            raise ValueError("boom")
+        return await target(ctx, msg)
+
+
+async def test_a_restart_into_another_id_does_not_wait_for_the_write_in_flight():
+    stuck, log, starts = GatedStore(), [], 0  # the gate stays shut
+
+    @Behaviors.setup
+    def incarnation(_ctx: ActorContext[Any]) -> Behavior[Any]:
+        nonlocal starts
+        starts += 1
+        store = stuck if starts == 1 else InMemoryStore[int]()
+        return counter(store, log).recover(f"c{starts}", empty=0)
+
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        actor = Behaviors.intercept(FailOutside)(incarnation)
+        ref = testkit.spawn(Behaviors.supervise(actor).on_failure(SupervisorStrategy.restart()))
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: stuck.events == ["saving"])
+        ref.tell(Boom())
+        ref.tell(Add(2, probe.ref))
+        assert await probe.receive_message() == 2
+
+
+async def test_a_child_with_its_parents_id_does_not_wait_for_the_parents_write():
+    # a child's task copies the parent's context, so it sees the parent's incarnation
+    stuck, log = GatedStore(), []  # the gate stays shut
+    child_store = InMemoryStore[int]()
+
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+
+        class SpawnsChild(BehaviorInterceptor[Any, Any]):
+            async def around_receive(
+                self, ctx: ActorContext[Any], msg: Any, target: ReceiveTarget[Any]
+            ) -> Behavior[Any]:
+                if isinstance(msg, Get):
+                    child = ctx.spawn(counter(child_store, log).recover("c", empty=0), "child")
+                    child.tell(Add(5, probe.ref))
+                    return Behaviors.same
+                return await target(ctx, msg)
+
+        ref = testkit.spawn(
+            Behaviors.intercept(SpawnsChild)(counter(stuck, log).recover("c", empty=0))
+        )
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: stuck.events == ["saving"])
+        ref.tell(Get(probe.ref))
+        assert await probe.receive_message() == 5

@@ -16,6 +16,8 @@
 | `PreRestart`, `PostStop` | same |
 | `SupervisorStrategy.resume / restart / stop / restartWithBackoff`, `withLimit`, `withStashCapacity` | same, snake_case |
 | `withResetBackoffAfter` | `Backoff.with_reset_after(seconds)` |
+| `Behaviors.intercept(() => interceptor)(behavior)`, `BehaviorInterceptor[Outer, Inner]`, `aroundStart / aroundReceive / aroundSignal / isSame`, `PreStartTarget / ReceiveTarget / SignalTarget`, `BehaviorSignalInterceptor` | `Behaviors.intercept(factory)(behavior)`, `BehaviorInterceptor[O, I]`, `async def around_start / around_receive / around_signal`, `is_same`, the same target names (awaited: `await target(ctx, msg)`, `await target.start(ctx)`), `BehaviorSignalInterceptor[I]`; the `ClassTag` is `intercept_message_class` |
+| `Behaviors.monitor[T](ref, behavior)`, `behavior.transformMessages[Outer] { case ... }`, `Behaviors.logMessages(behavior)`, `Behaviors.logMessages(logOptions, behavior)`, `LogOptions().withEnabled / withLevel / withLogger` | `Behaviors.monitor(ref, behavior)`, `Behaviors.transform_messages(behavior, matcher)` with a matcher that returns None for unmatched, `Behaviors.log_messages(behavior)`, `Behaviors.log_messages(behavior, opts)`, `LogOptions().with_enabled / with_level / with_logger` with a `logging` level; the `ClassTag` is `message_class` |
 | `Behaviors.setup(ctx => ...)` | `@Behaviors.setup` on a `def`, or the call form; the same for `receive`, `receive_message` and `receive_signal` |
 | (none) | `ctx.timers`, the same scheduler `with_timers` hands out, so one `setup` needs no timer factory layer |
 | `Behaviors.withTimers`, `TimerScheduler.startSingleTimer / startTimerWithFixedDelay / cancel / cancelAll / isTimerActive` | same, snake_case |

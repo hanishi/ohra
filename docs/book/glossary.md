@@ -26,6 +26,7 @@ Each term in plain words, with the chapter that introduces it. [Appendix A](appe
 - **Guardian.** The first actor, the one you pass to `ActorSystem(...)`. The system itself is a ref to it. [Chapter 2](02-actor-system.md#the-idea)
 - **Hand-over.** When the oldest node leaves, it stops its singleton and tells the next oldest to start one. Shards move the same way, by **hand-off**. [Chapter 6](06-singleton.md#the-idea), [chapter 7](07-sharding.md#how-it-works)
 - **Health check.** An HTTP route that Kubernetes calls to ask a pod whether it is alive (`/alive`) or ready for traffic (`/ready`). [Chapter 8](08-management-and-kubernetes.md#the-idea); the sharding check, [chapter 7](07-sharding.md#health-check)
+- **Interceptor.** An object put in front of a behavior with `Behaviors.intercept`, which sees each message and signal before the behavior does, and can pass it on, change it or keep it back. `Behaviors.monitor`, `transform_messages` and `log_messages` are interceptors. [Chapter 1](01-actors.md#interceptors)
 - **Leader.** The reachable node with the lowest address. It is the only node that changes members' statuses. [Chapter 5](05-cluster.md#the-idea)
 - **Mailbox.** An actor's queue of messages waiting to be handled. [Chapter 1](01-actors.md#the-idea)
 - **Management.** The small HTTP server on each node that serves the health checks, read-only cluster routes and the bootstrap. [Chapter 8](08-management-and-kubernetes.md#the-idea)

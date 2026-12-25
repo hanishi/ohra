@@ -10,10 +10,10 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from types import UnionType
-from typing import TYPE_CHECKING, Any, Protocol, TypeAliasType, final
+from typing import TYPE_CHECKING, Any, Protocol, TypeAliasType, final, overload
 
 from .signals import Signal
 from .supervision import SupervisorStrategy
@@ -311,6 +311,12 @@ class LogOptions:
         return replace(self, logger=logger)
 
 
+class _Decorator(Protocol):
+    """Wraps a behavior of any message type."""
+
+    def __call__[T](self, behavior: Behavior[T], /) -> Behavior[T]: ...
+
+
 class _SuperviseBuilder[T]:
     __slots__ = ("_behavior",)
 
@@ -423,6 +429,45 @@ class Behaviors:
             return TransformMessagesInterceptor(matcher, message_class)
 
         return Behaviors.intercept(make)(behavior)
+
+    @overload
+    @staticmethod
+    def with_mdc(
+        static_mdc: Mapping[str, str], *, message_class: InterceptMessageClass = object
+    ) -> _Decorator: ...
+    @overload
+    @staticmethod
+    def with_mdc[T](
+        static_mdc: Mapping[str, str],
+        mdc_for_message: Callable[[T], Mapping[str, str]],
+        message_class: InterceptMessageClass = object,
+    ) -> Callable[[Behavior[T]], Behavior[T]]: ...
+    @overload
+    @staticmethod
+    def with_mdc[T](
+        *,
+        mdc_for_message: Callable[[T], Mapping[str, str]],
+        message_class: InterceptMessageClass = object,
+    ) -> Callable[[Behavior[T]], Behavior[T]]: ...
+    @staticmethod
+    def with_mdc(
+        static_mdc: Mapping[str, str] | None = None,
+        mdc_for_message: Callable[[Any], Mapping[str, str]] | None = None,
+        message_class: InterceptMessageClass = object,
+    ) -> Callable[[Behavior[Any]], Behavior[Any]]:
+        """Put values on the log records made while a behavior starts and while it handles a
+        message or signal: ``Behaviors.with_mdc({"service": "cart"}, tx_id)(behavior)``.
+        ``static_mdc`` is on all of them, and ``mdc_for_message(msg)`` on those of a message, of
+        ``message_class``. Add an ``MdcFilter`` to a logging handler to see them. Of two in a
+        stack the outermost applies; one that a handler returns replaces the current one."""
+        from .interceptors import WithMdcBehaviorInterceptor
+
+        values = dict(static_mdc or {})
+
+        def make() -> BehaviorInterceptor[Any, Any]:
+            return WithMdcBehaviorInterceptor(values, mdc_for_message, message_class)
+
+        return Behaviors.intercept(make)
 
     @staticmethod
     def supervise[T](behavior: Behavior[T]) -> _SuperviseBuilder[T]:

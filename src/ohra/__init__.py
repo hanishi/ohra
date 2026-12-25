@@ -174,6 +174,7 @@ from .eventstream import (
     UnhandledMessage,
 )
 from .mailbox import MailboxOverflowError, MailboxSelector
+from .mdc import MdcFilter
 from .management import Management, ManagementSettings
 from .management.bootstrap import ClusterBootstrap, ClusterBootstrapSettings
 from .management.kubernetes import KubernetesApiServiceDiscovery, KubernetesApiSettings
@@ -351,6 +352,7 @@ __all__ = [
     "Lookup",
     "MailboxOverflowError",
     "MailboxSelector",
+    "MdcFilter",
     "Materializer",
     "Member",
     "MemberDowned",

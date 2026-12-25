@@ -1,7 +1,8 @@
-"""Pekko's interceptors behind the ``Behaviors`` combinators (``InterceptorImpl.scala``):
-``MonitorInterceptor``, ``LogMessagesInterceptor`` and ``TransformMessagesInterceptor``.
-Internal, as Pekko's are ``private[pekko]``: use ``Behaviors.monitor``,
-``Behaviors.log_messages`` and ``Behaviors.transform_messages``.
+"""Pekko's interceptors behind the ``Behaviors`` combinators (``InterceptorImpl.scala`` and
+``WithMdcBehaviorInterceptor.scala``): ``MonitorInterceptor``, ``LogMessagesInterceptor``,
+``TransformMessagesInterceptor`` and ``WithMdcBehaviorInterceptor``. Internal, as Pekko's are
+``private[pekko]``: use ``Behaviors.monitor``, ``Behaviors.log_messages``,
+``Behaviors.transform_messages`` and ``Behaviors.with_mdc``.
 
 They live here, not in ``behavior.py``, as they need remoting's ``tell_or_drop``, which
 ``behavior.py`` cannot import; ``Behaviors`` imports this module when it is first used.
@@ -10,7 +11,7 @@ They live here, not in ``behavior.py``, as they need remoting's ``tell_or_drop``
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,10 +21,13 @@ from .behavior import (
     Behaviors,
     InterceptMessageClass,
     LogOptions,
+    PreStartTarget,
     ReceiveTarget,
     SignalTarget,
 )
+from .cell import without_interceptor
 from .context import ActorContext
+from .mdc import NO_MDC, current_mdc
 from .ref import ActorRef
 from .remote.remoting import tell_or_drop
 from .signals import Signal
@@ -112,3 +116,45 @@ class TransformMessagesInterceptor[O, I](BehaviorInterceptor[O, I]):
         if transformed is None:
             return Behaviors.unhandled
         return await target(ctx, transformed)
+
+
+@dataclass(frozen=True, slots=True)
+class WithMdcBehaviorInterceptor[T](BehaviorInterceptor[T, T]):
+    """Pekko's WithMdcBehaviorInterceptor: sets the MDC while the inner behavior starts and
+    handles each message and signal."""
+
+    static_mdc: Mapping[str, str]
+    mdc_for_message: Callable[[T], Mapping[str, str]] | None = None
+    intercept_message_class: InterceptMessageClass = object
+
+    async def around_start(self, ctx: ActorContext[T], target: PreStartTarget[T]) -> Behavior[T]:
+        # when declaring we expect the outermost to win, so eliminate any with_mdc already in
+        # the started stack
+        token = current_mdc.set(self.static_mdc)
+        try:
+            return without_interceptor(await target.start(ctx), self)
+        finally:
+            current_mdc.reset(token)
+
+    # in the normal case, a new with_mdc replaces the previous one
+    def is_same(self, other: BehaviorInterceptor[Any, Any]) -> bool:
+        return isinstance(other, WithMdcBehaviorInterceptor)
+
+    async def around_receive(
+        self, ctx: ActorContext[T], msg: T, target: ReceiveTarget[T]
+    ) -> Behavior[T]:
+        dynamic = NO_MDC if self.mdc_for_message is None else self.mdc_for_message(msg)
+        token = current_mdc.set({**self.static_mdc, **dynamic} if dynamic else self.static_mdc)
+        try:
+            return await target(ctx, msg)
+        finally:
+            current_mdc.reset(token)
+
+    async def around_signal(
+        self, ctx: ActorContext[T], signal: Signal, target: SignalTarget[T]
+    ) -> Behavior[T]:
+        token = current_mdc.set(self.static_mdc)
+        try:
+            return await target(ctx, signal)
+        finally:
+            current_mdc.reset(token)

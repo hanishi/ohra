@@ -555,7 +555,7 @@ After `log_with_mdc()`, sending `Order("t-1", "tea")` to `orders` logs `INFO [or
 - **On the record.** Each key becomes an attribute, so a format can use `%(txId)s`; `defaults` covers the records that have none. `record.mdc` holds all of them as a dict. A key that a record already uses, such as `name` or `message`, is only there.
 - **Two in a stack.** The outermost `with_mdc` applies. When a handler returns a behavior wrapped in another one, that one replaces it.
 - **Work started in a handler,** by `ctx.pipe_to_self` or `asyncio.create_task`, keeps the values of the message that started it, for as long as it runs. A child actor or a stream does not: a child has only what its own `with_mdc` sets.
-- **Messages that waited.** A message replayed from a stash is logged with the values of the message that caused the replay, and one that waited for a backoff restart with the first argument's only. What a persisted actor does when its store answers is logged without any values: building the behavior from the state, the `then_run` effects, and the commands that waited for the recovery or for a write. In a busy actor that is many of its commands, so put the id in their log messages too.
+- **Messages that waited.** A message replayed from a stash is logged with the values of the message that caused the replay, and one that waited for a backoff restart with the first argument's only, when the `with_mdc` is outside the `supervise`. What a persisted actor does when its store answers is logged without any values: building the behavior from the state, the `then_run` effects, and the commands that waited for the recovery or for a write. In a busy actor that is many of its commands, so put the id in their log messages too.
 
 ### Runtime model
 

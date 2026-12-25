@@ -1142,13 +1142,18 @@ class ActorCell[T]:
             # a failing recovery is a failing start, as when recover's load ran in a setup
             held = _uncovered(sup.inner)
             starting = isinstance(held, Holding) and held.held.recovery_failed
-            return await self._on_failure(sup, e, during_start=starting)
+            answer = isinstance(item, StoreAnswer)
+            return await self._on_failure(sup, e, during_start=starting, store_answer=answer)
         if nb is SAME or nb is UNHANDLED:
             return nb
         return _rewrap(sup, nb)
 
     async def _on_failure(
-        self, sup: _Supervisor[T], e: Exception, during_start: bool = False
+        self,
+        sup: _Supervisor[T],
+        e: Exception,
+        during_start: bool = False,
+        store_answer: bool = False,
     ) -> Behavior[T]:
         strategy = sup.template.strategy
         now = asyncio.get_running_loop().time()
@@ -1157,7 +1162,9 @@ class ActorCell[T]:
                 if during_start:
                     raise e
                 held = _uncovered(sup.inner)
-                if isinstance(held, Holding):
+                # an interceptor may fail on another message during the store call: then, as in
+                # Pekko, only that message is dropped, and the Holding waits on for its answer
+                if store_answer and isinstance(held, Holding):
                     # carry on with the behavior built once the store answered, or, if the store
                     # call itself failed, the one from before it; it gets what came meanwhile
                     h = held.held

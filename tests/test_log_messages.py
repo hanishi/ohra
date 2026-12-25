@@ -151,6 +151,20 @@ async def test_log_messages_once_per_stack_initially(caplog: pytest.LogCaptureFi
         assert logged(caplog, logging.DEBUG) == [f"actor [{ref.path}] received message: Hello"]
 
 
+async def test_log_messages_with_different_options_both_log(caplog: pytest.LogCaptureFixture):
+    caplog.set_level(logging.DEBUG, logger=DEFAULT_LOGGER)
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[str] = testkit.create_test_probe()
+        inner = Behaviors.monitor(probe.ref, Behaviors.ignore)
+        info = LogOptions().with_level(logging.INFO)
+        ref = testkit.spawn(Behaviors.log_messages(Behaviors.log_messages(inner), info))
+        ref.tell("Hello")
+        await probe.expect_message("Hello")
+        received = [f"actor [{ref.path}] received message: Hello"]
+        assert logged(caplog, logging.INFO) == received
+        assert logged(caplog, logging.DEBUG) == received
+
+
 async def test_log_messages_once_per_stack_recursively(caplog: pytest.LogCaptureFixture):
     caplog.set_level(logging.DEBUG, logger=DEFAULT_LOGGER)
     async with ActorTestKit() as testkit:

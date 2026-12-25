@@ -962,6 +962,109 @@ async def test_an_intercepted_persisted_actor_under_supervise_keeps_its_stash_wh
     assert store.states["c"] == (5, 2)
 
 
+class SlowSave(InMemoryStore[int]):
+    """The first save waits for ``gate``, then succeeds, or fails if ``fails``. ``saving`` is set
+    once it has begun, and ``loads`` counts the loads."""
+
+    def __init__(self, fails: bool = False) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+        self.fails = fails
+        self.saving = False
+        self.loads = 0
+
+    async def load(self, persistence_id: str) -> tuple[int, int] | None:
+        self.loads += 1
+        return await super().load(persistence_id)
+
+    async def save(self, persistence_id: str, state: int, revision: int) -> None:
+        if not self.saving:
+            self.saving = True
+            await self.gate.wait()
+            if self.fails:
+                raise OSError("db down")
+        await super().save(persistence_id, state, revision)
+
+
+def reject_negative(msg: Add) -> Add:
+    if msg.n < 0:
+        raise ValueError("negative")
+    return msg
+
+
+class RejectNegative(BehaviorInterceptor[Add, Add]):
+    async def around_receive(
+        self, ctx: ActorContext[Add], msg: Add, target: ReceiveTarget[Add]
+    ) -> Behavior[Add]:
+        return await target(ctx, reject_negative(msg))
+
+
+REJECTS: dict[str, Callable[[Behavior[Add]], Behavior[Add]]] = {
+    "intercept": Behaviors.intercept(RejectNegative),
+    "transform": lambda b: Behaviors.transform_messages(b, reject_negative),
+}
+
+
+@pytest.mark.parametrize("rejects", REJECTS)
+@pytest.mark.parametrize("fails", [False, True], ids=["save-lands", "save-fails"])
+async def test_resume_after_an_interceptor_fails_during_a_write_drops_only_that_message(
+    fails: bool, rejects: str, caplog: pytest.LogCaptureFixture
+):
+    # as Pekko's resume, which keeps the PersistingState
+    store = SlowSave(fails)
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        actor = REJECTS[rejects](adder(store, None))
+        ref = testkit.spawn(Behaviors.supervise(actor).on_failure(SupervisorStrategy.resume()))
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.saving)
+        ref.tell(Add(2, probe.ref))  # held behind the write
+        ref.tell(Add(-1, probe.ref))  # fails in the interceptor, with the write in flight
+        await eventually(lambda: "resuming after ValueError" in caplog.text)
+        ref.tell(Add(3, probe.ref))  # held too
+        store.gate.set()
+        assert await probe.receive_messages(2 if fails else 3) == ([2, 5] if fails else [1, 3, 6])
+    assert store.states["c"] == ((5, 2) if fails else (6, 3))
+
+
+@pytest.mark.parametrize("rejects", REJECTS)
+@pytest.mark.parametrize("fails", [False, True], ids=["save-lands", "save-fails"])
+@pytest.mark.parametrize(
+    "strategy",
+    [SupervisorStrategy.restart(), SupervisorStrategy.restart_with_backoff(0.01, 0.01, 0)],
+    ids=["restart", "backoff"],
+)
+async def test_a_restart_during_a_write_loads_once_the_write_has_ended(
+    strategy: SupervisorStrategy, fails: bool, rejects: str
+):
+    store, starts = SlowSave(fails), 0
+
+    @Behaviors.setup
+    def incarnation(_ctx: ActorContext[Add]) -> Behavior[Add]:
+        nonlocal starts
+        starts += 1
+        return adder(store, None)
+
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        actor = REJECTS[rejects](incarnation)
+        ref = testkit.spawn(Behaviors.supervise(actor).on_failure(strategy))
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.saving)
+        ref.tell(Add(2, probe.ref))  # held behind the write
+        ref.tell(Add(-1, probe.ref))  # fails in the interceptor, with the write in flight
+        await eventually(lambda: starts == 2)
+        await asyncio.sleep(0.01)  # a load that did not wait would run now
+        assert store.loads == 1
+        store.gate.set()
+        # the held Add(2) goes to the new incarnation, on what the write left; Add(1)'s reply was
+        # the old one's to send
+        await probe.expect_message(2 if fails else 3)
+        ref.tell(Add(3, probe.ref))
+        await probe.expect_message(5 if fails else 6)
+    assert store.states["c"] == ((5, 2) if fails else (6, 3))
+
+
 @dataclass(frozen=True)
 class Plus:
     n: int

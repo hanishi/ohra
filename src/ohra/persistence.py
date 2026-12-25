@@ -196,6 +196,7 @@ class _Incarnation:
     owner: Persisted[Any, Any]
     revision: int
     task: asyncio.Task[Any] | None
+    saved: asyncio.Event | None = None  # set once the latest save has ended, either way
 
     @property
     def store(self) -> Store[Any]:
@@ -263,7 +264,19 @@ class Persisted[S, T]:
 
         def setup(ctx: ActorContext[T]) -> Behavior[T]:
             token = object()
-            ctx.pipe_to_self(self.store.load(persistence_id), lambda r: _loaded(token, r))
+            inc = _current.get()  # the incarnation a restart replaced, if one did
+            saved = None
+            if inc is not None and inc.task is asyncio.current_task():
+                saved = inc.saved if inc.persistence_id == persistence_id else None
+
+            async def load() -> tuple[S, int] | None:
+                # A restart may come during a save, when an interceptor fails on another message.
+                # A load that overtook the save would leave this incarnation a revision behind.
+                if saved is not None:
+                    await saved.wait()
+                return await self.store.load(persistence_id)
+
+            ctx.pipe_to_self(load(), lambda r: _loaded(token, r))
             ctx.timers.start_single_timer(
                 _RECOVERY_TIMER, cast(T, _RecoveryTimeout(token)), recovery_timeout
             )
@@ -391,10 +404,16 @@ def _node[S, T](
         internal stash until it answers."""
         inc = _incarnation(owner)
         token = object()
-        ctx.pipe_to_self(
-            inc.store.save(inc.persistence_id, state, inc.revision + 1),
-            lambda r: _saved(token, r),
-        )
+        saved = asyncio.Event()
+        _current.set(replace(inc, saved=saved))
+
+        async def save() -> None:
+            try:
+                await inc.store.save(inc.persistence_id, state, inc.revision + 1)
+            finally:
+                saved.set()
+
+        ctx.pipe_to_self(save(), lambda r: _saved(token, r))
 
         def done(msg: object, held: Held) -> Behavior[T] | None:
             match msg:

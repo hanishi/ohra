@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import cast
 
 import pytest
 
@@ -65,6 +66,15 @@ async def test_filter_messages():
         ref.tell(43)
         await probe.expect_message("42")
         await probe.expect_message("43")
+
+
+async def test_a_message_the_matcher_does_not_match_is_published_as_unhandled():
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[str] = testkit.create_test_probe()
+        unhandled = testkit.create_unhandled_message_probe()
+        ref = testkit.spawn(int_to_string(probe.ref))
+        ref.tell(13)
+        assert (await unhandled.receive_message()).message == 13
 
 
 async def test_not_build_up_when_the_same_transform_messages_is_used_many_times_initially():
@@ -290,3 +300,43 @@ async def test_not_build_up_when_the_same_transform_messages_recurses_around_sup
             ref.tell(msg)
             await probe.expect_message(msg)
             assert transform_count == n
+
+
+async def test_a_replay_through_a_recursive_transform_messages_skips_the_inner_type():
+    # the first replayed message returns the stack wrapped again, and the replay goes on with
+    # that, as Pekko's: message_class, its ClassTag, keeps the matcher off the inner type
+    matched: list[str] = []
+
+    def parse(text: str) -> int | None:
+        matched.append(text)
+        return int(text)
+
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+
+        def counter(total: int) -> Behavior[str]:
+            @Behaviors.receive_message
+            def on_message(n: int) -> Behavior[int]:
+                probe.ref.tell(total + n)
+                return cast(Behavior[int], counter(total + n))
+
+            return Behaviors.transform_messages(on_message, parse, message_class=str)
+
+        def stashing(stash: StashBuffer[int]) -> Behavior[int]:
+            @Behaviors.receive_message
+            def on_message(n: int) -> Behavior[int]:
+                if n:
+                    stash.stash(n)
+                    return Behaviors.same
+                return stash.unstash_all(cast(Behavior[int], counter(0)))
+
+            return on_message
+
+        inner = Behaviors.with_stash(10, stashing)
+        ref = testkit.spawn(Behaviors.transform_messages(inner, parse, message_class=str))
+        for text in ("1", "2", "3", "0"):
+            ref.tell(text)
+        assert await probe.receive_messages(3) == [1, 3, 6]
+        ref.tell("4")
+        await probe.expect_message(10)
+    assert matched == ["1", "2", "3", "0", "4"]

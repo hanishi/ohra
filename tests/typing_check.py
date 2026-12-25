@@ -392,4 +392,14 @@ def combinators_are_typed(str_ref: ActorRef[str], int_ref: ActorRef[int]) -> Non
     Behaviors.monitor(int_ref, on_str)  # type: ignore[arg-type]
     Behaviors.log_messages(on_str, LogOptions().with_level(logging.INFO))
     Behaviors.log_messages(LogOptions(), on_str)  # type: ignore[arg-type]
-    print(ints)
+
+    def int_mdc(n: int) -> dict[str, str]:
+        return {"n": str(n)}
+
+    strs: Behavior[str] = Behaviors.with_mdc({"a": "b"})(on_str)
+    ints = Behaviors.with_mdc({"a": "b"}, int_mdc)(ints)
+    ints = Behaviors.with_mdc(mdc_for_message=int_mdc)(ints)
+    ints = Behaviors.with_mdc({"a": "b"})(on_str)  # type: ignore[assignment]
+    Behaviors.with_mdc({"a": "b"}, int_mdc)(on_str)  # type: ignore[arg-type]
+    Behaviors.with_mdc({"a": 1})  # type: ignore[dict-item]
+    print(ints, strs)

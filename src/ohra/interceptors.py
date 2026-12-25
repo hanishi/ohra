@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
 from .behavior import (
     Behavior,
@@ -126,6 +126,7 @@ class WithMdcBehaviorInterceptor[T](BehaviorInterceptor[T, T]):
     static_mdc: Mapping[str, str]
     mdc_for_message: Callable[[T], Mapping[str, str]] | None = None
     intercept_message_class: InterceptMessageClass = object
+    _around_backoff: ClassVar[bool] = True  # a restart starts the behavior and replays its stash
 
     async def around_start(self, ctx: ActorContext[T], target: PreStartTarget[T]) -> Behavior[T]:
         # when declaring we expect the outermost to win, so eliminate any with_mdc already in

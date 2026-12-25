@@ -550,12 +550,12 @@ def log_with_mdc() -> None:
 
 After `log_with_mdc()`, sending `Order("t-1", "tea")` to `orders` logs `INFO [orders t-1] ordered tea`.
 
-- **The values.** The first argument is on every record, the ones made while the actor starts or handles a signal included. The function's result is added while its message is handled, and wins where both have a key. Either may be left out: `with_mdc({"service": "orders"})`, or `with_mdc(mdc_for_message=order_mdc)`. `message_class` limits the messages, as in the other combinators.
+- **The values.** The first argument is on the records made while the actor starts, restarts, or handles a message or a signal. The function's result is added while its message is handled, and wins where both have a key. Either may be left out: `with_mdc({"service": "orders"})`, or `with_mdc(mdc_for_message=order_mdc)`. Write the function with a `def`, as here: a type checker cannot tell what a bare lambda takes. `message_class` limits the messages, as in the other combinators.
 - **The filter goes on a handler,** not on a logger: Python does not run a logger's filters on the records of its child loggers. With a `QueueHandler`, put it on that handler, since the listener's thread has no values to copy.
 - **On the record.** Each key becomes an attribute, so a format can use `%(txId)s`; `defaults` covers the records that have none. `record.mdc` holds all of them as a dict. A key that a record already uses, such as `name` or `message`, is only there.
 - **Two in a stack.** The outermost `with_mdc` applies. When a handler returns a behavior wrapped in another one, that one replaces it.
-- **Work started in a handler,** by `ctx.pipe_to_self` or `asyncio.create_task`, keeps the values of the message that started it. A child actor does not: it has only what its own `with_mdc` sets.
-- **Messages that waited.** A message replayed from a stash is logged with the values of the message that caused the replay. What a persisted actor does when its store answers, its `then_run` effects and the commands it held meanwhile included, is logged without any.
+- **Work started in a handler,** by `ctx.pipe_to_self` or `asyncio.create_task`, keeps the values of the message that started it, for as long as it runs. A child actor or a stream does not: a child has only what its own `with_mdc` sets.
+- **Messages that waited.** A message replayed from a stash is logged with the values of the message that caused the replay, and one that waited for a backoff restart with the first argument's only. What a persisted actor does when its store answers is logged without any values: building the behavior from the state, the `then_run` effects, and the commands that waited for the recovery or for a write. In a busy actor that is many of its commands, so put the id in their log messages too.
 
 ### Runtime model
 

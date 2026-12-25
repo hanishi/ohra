@@ -13,7 +13,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from types import UnionType
-from typing import TYPE_CHECKING, Any, Protocol, TypeAliasType, final, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, TypeAliasType, final, overload
 
 from .signals import Signal
 from .supervision import SupervisorStrategy
@@ -234,6 +234,9 @@ class BehaviorInterceptor[O, I](ABC):
     messages."""
 
     intercept_message_class: InterceptMessageClass = object
+    # True if around_signal also gets a backoff's restart and reset, which are signals in Pekko.
+    # Internal: ohra keeps them from users' interceptors, which could lose them.
+    _around_backoff: ClassVar[bool] = False
 
     async def around_start(self, ctx: ActorContext[O], target: PreStartTarget[I]) -> Behavior[I]:
         """Intercept the actor's start; ``await target.start(ctx)`` starts the inner behavior.

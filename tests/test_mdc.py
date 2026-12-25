@@ -310,6 +310,30 @@ async def test_the_outermost_wins_past_a_supervisor_until_it_restarts_the_inner_
         assert messages["later"] == [{}, {"inner": "true"}]
 
 
+async def test_a_backoff_restart_and_what_it_stashed_have_the_static_values(logged: Logged):
+    # as Pekko's: ScheduledRestart is a signal, which reaches around_signal
+    starts = 0
+
+    @Behaviors.setup
+    def failing_first(ctx: ActorContext[str]) -> Behavior[str]:
+        nonlocal starts
+        starts += 1
+        ctx.log.info(f"start {starts}")
+        if starts == 1:
+            raise ValueError("first")
+        return log_text
+
+    backoff = SupervisorStrategy.restart_with_backoff(0.05, 0.05, 0)
+    supervised = Behaviors.supervise(failing_first).on_failure(backoff)
+    async with ActorTestKit() as testkit:
+        ref = testkit.spawn(Behaviors.with_mdc({"static": "1"}, text_id)(supervised))
+        ref.tell("stashed")
+        await eventually(lambda: logged("stashed") == [{"static": "1"}])
+        assert logged("start 1") == logged("start 2") == [{"static": "1"}]
+        ref.tell("later")
+        await eventually(lambda: logged("later") == [{"static": "1", "text": "later"}])
+
+
 @dataclass(frozen=True)
 class Add:
     n: int

@@ -214,7 +214,7 @@ class _Target:
 
 def _internal(item: object) -> bool:
     """ohra's own traffic, which no interceptor sees: a store's answers, the poison pill to a
-    Holding, and the backoff signals for a supervisor further in."""
+    Holding, and the backoff signals for a supervisor further in (these only with_mdc gets)."""
     return (
         isinstance(item, (StoreAnswer, _BackoffRestart, _ResetRestartCount)) or item is POISON_PILL
     )
@@ -1110,7 +1110,7 @@ class ActorCell[T]:
             return await self._supervise(b, sig, is_signal=True)
         if isinstance(b, _Interceptor):
             w = cast(_Interceptor[T, Any], b)
-            if _internal(sig):
+            if _internal(sig) and not w.interceptor._around_backoff:  # pyright: ignore[reportPrivateUsage]
                 return await self._intercepted(w, await self._on_signal(w.inner, sig))
             target = _Target(self, w.inner, signal=True)
             nb = await self._intercepted(

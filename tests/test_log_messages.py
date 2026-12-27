@@ -1,7 +1,6 @@
 """Behaviors.log_messages.
 
-Ported from Apache Pekko's LogMessagesSpec (actor-typed-tests), the tests that need no MDC; the
-two MDC tests come with ``Behaviors.with_mdc``. Narrowed:
+Ported from Apache Pekko's LogMessagesSpec (actor-typed-tests). Narrowed:
 
 - ``caplog`` stands in for ``LoggingTestKit``, and a ``logging`` level int for slf4j's
   ``Level``. The default logger is ``ohra.interceptors``, the module, where Pekko's is named
@@ -22,7 +21,7 @@ from typing import Any, cast
 
 import pytest
 
-from ohra import ActorRef, Behavior, Behaviors, LogOptions, SupervisorStrategy
+from ohra import ActorRef, Behavior, Behaviors, LogOptions, MdcFilter, SupervisorStrategy
 from ohra.testkit import ActorTestKit, TestProbe
 
 from .util import eventually
@@ -98,6 +97,31 @@ async def test_log_messages_of_different_type(caplog: pytest.LogCaptureFixture):
         cast(ActorRef[Any], ref).tell(13)
         received = f"actor [{ref.path}] received message: 13"
         await eventually(lambda: received in logged(caplog, logging.DEBUG))
+
+
+async def test_log_messages_with_decorated_mdc_values_in_different_actors(
+    caplog: pytest.LogCaptureFixture,
+):
+    # the spec's "with decorated MDC values" and "with different ... in different actors"
+    caplog.set_level(logging.DEBUG, logger=DEFAULT_LOGGER)
+    mdc_filter = MdcFilter()
+    caplog.handler.addFilter(mdc_filter)
+
+    def mdc_of(text: str) -> list[dict[str, str]]:
+        return [cast(Any, r).mdc for r in caplog.records if r.getMessage() == text]
+
+    async with ActorTestKit() as testkit:
+        inner: Behavior[str] = Behaviors.log_messages(Behaviors.ignore)
+        refs = {v: testkit.spawn(Behaviors.with_mdc({"mdc": v})(inner)) for v in ("true", "false")}
+        for ref in refs.values():
+            ref.tell("Hello")
+        for value, ref in refs.items():
+            received = f"actor [{ref.path}] received message: Hello"
+            await eventually(lambda: bool(mdc_of(received)))
+            await testkit.stop(ref)
+            assert mdc_of(received) == [{"mdc": value}]
+            assert mdc_of(f"actor [{ref.path}] received signal: PostStop") == [{"mdc": value}]
+    caplog.handler.removeFilter(mdc_filter)
 
 
 # --- ohra's ----------------------------------------------------------------------------------

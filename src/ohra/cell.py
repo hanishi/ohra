@@ -40,6 +40,7 @@ from .behavior import (
 )
 from .context import ActorContext
 from .mailbox import MailboxOverflowError, MailboxSelector
+from .mdc import NO_MDC, current_mdc
 from .eventstream import AddressTerminated
 from .ref import ActorRef, FunctionRef, LocalRef, PromiseRef, new_uid
 from .result import Failure, Success, Try
@@ -213,7 +214,7 @@ class _Target:
 
 def _internal(item: object) -> bool:
     """ohra's own traffic, which no interceptor sees: a store's answers, the poison pill to a
-    Holding, and the backoff signals for a supervisor further in."""
+    Holding, and the backoff signals for a supervisor further in (these only with_mdc gets)."""
     return (
         isinstance(item, (StoreAnswer, _BackoffRestart, _ResetRestartCount)) or item is POISON_PILL
     )
@@ -244,6 +245,23 @@ def _in_stack(b: Behavior[Any] | None, interceptor: BehaviorInterceptor[Any, Any
             b = b.inner
         else:
             return False
+
+
+def without_interceptor(
+    b: Behavior[Any], interceptor: BehaviorInterceptor[Any, Any]
+) -> Behavior[Any]:
+    """The ``loop`` in Pekko's ``WithMdcBehaviorInterceptor.aroundStart``: a started behavior
+    without the interceptors that are ``is_same`` as ``interceptor``, through interceptors and
+    supervisors. A supervisor changes in place, and its restart starts its template again."""
+    if isinstance(b, _Interceptor):
+        w = cast(_Interceptor[Any, Any], b)
+        inner = without_interceptor(w.inner, interceptor)
+        if w.interceptor.is_same(interceptor):
+            return inner
+        return w if inner is w.inner else _Interceptor(w.interceptor, inner, w.classes)
+    if isinstance(b, _Supervisor) and b.inner is not None:
+        b.inner = without_interceptor(b.inner, interceptor)
+    return b
 
 
 def _wrap[O, I](
@@ -776,6 +794,7 @@ class ActorCell[T]:
     # --- message loop ----------------------------------------------------------------
 
     async def _run(self) -> None:
+        current_mdc.set(NO_MDC)  # not the one of the message this actor was spawned under
         try:
             self._set(await self._start(self._initial))
             while not isinstance(self._behavior, Stopped):
@@ -1091,7 +1110,7 @@ class ActorCell[T]:
             return await self._supervise(b, sig, is_signal=True)
         if isinstance(b, _Interceptor):
             w = cast(_Interceptor[T, Any], b)
-            if _internal(sig):
+            if _internal(sig) and not w.interceptor._around_backoff:  # pyright: ignore[reportPrivateUsage]
                 return await self._intercepted(w, await self._on_signal(w.inner, sig))
             target = _Target(self, w.inner, signal=True)
             nb = await self._intercepted(

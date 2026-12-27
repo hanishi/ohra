@@ -1,7 +1,6 @@
 """Behaviors.intercept, BehaviorInterceptor and BehaviorSignalInterceptor.
 
-Ported from Apache Pekko's InterceptSpec (actor-typed-tests), but for "be possible to combine
-with MDC", which comes with ``with_mdc``. Narrowed:
+Ported from Apache Pekko's InterceptSpec (actor-typed-tests). Narrowed:
 
 - A ``ClassTag`` is ``intercept_message_class``.
 - "be useful for implementing signal based PoisonPill" and "be possible to combine with
@@ -615,6 +614,23 @@ async def test_be_possible_to_combine_with_transform_messages():
         await probe.expect_message("A")
         cast(ActorRef[Any], ref).tell(ExternalResponse("b"))
         await probe.expect_message("b")  # bypass transform_messages interceptor
+
+
+async def test_be_possible_to_combine_with_mdc():
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[str] = testkit.create_test_probe()
+
+        def mdc_for_message(msg: Command) -> dict[str, str]:
+            probe.ref.tell(f"mdc:{msg.s.upper()}")
+            return {"msg": msg.s.upper()}
+
+        with_mdc = Behaviors.with_mdc({"x": "y"}, mdc_for_message, message_class=Command)
+        ref = testkit.spawn(with_mdc(multi_protocol(probe.ref)))
+        ref.tell(Command("a"))
+        await probe.expect_message("mdc:A")
+        await probe.expect_message("a")
+        cast(ActorRef[Any], ref).tell(ExternalResponse("b"))
+        await probe.expect_message("b")  # bypass mdc interceptor
 
 
 async def test_be_possible_to_combine_with_poison_pill_interceptor():

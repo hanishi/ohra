@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from ..eventstream import EventStream
+from ..mdc import NO_MDC, current_mdc
 from ..ref import UNDEFINED_UID
 from . import remoting as transport
 from .control import HandshakeReq, Quarantined
@@ -413,6 +414,7 @@ class Association:
         """Opens the connection and handshakes, retrying within handshake_timeout while frames
         are held or system messages wait to be resent; ends when the connection ends with
         neither."""
+        current_mdc.set(NO_MDC)  # not the one of the message whose tell opened the connection
         settings = self.remoting.settings
         loop = asyncio.get_running_loop()
         deadline = loop.time() + settings.handshake_timeout

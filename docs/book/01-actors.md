@@ -397,6 +397,8 @@ def audited(audit: ActorRef[str]) -> Behavior[str]:
 
 Each sees the messages as its place in the stack does. Sending `"7"`, `"x"` and `"5"` logs and monitors all three, as text, and `counter` prints `7` and `12`; `"x"` is published as `UnhandledMessage`. A monitor or `log_messages` outside a `supervise` sees a message that fails the behavior once, as it does when inside.
 
+A fourth, `Behaviors.with_mdc`, puts values such as a transaction id on the log records an actor makes: see [Values on every record](#values-on-every-record).
+
 ### Timers and stash
 
 `ctx.timers` is the actor's `TimerScheduler`. Starting a timer with a key already in use cancels the old one, and a message from a cancelled timer that already reached the mailbox is dropped. A `StashBuffer` holds messages for later; `buffer.unstash_all(behavior)` replays them before any new one. `buffer.unstash(behavior, n, wrap)` replays at most `n` from the head, each passed through `wrap` first (use `lambda m: m` for none), and leaves the rest stashed (on an empty buffer it behaves as `unstash_all` does); `buffer.foreach(f)` calls `f` on each stashed message, oldest first, and leaves them stashed; `buffer.clear()` drops them all. One `setup` is enough to wire timers, a stash and state:
@@ -509,6 +511,51 @@ ohra logs through Python's standard `logging` and configures nothing, so the app
 | `ohra.coordinated_shutdown`, `ohra.remote`, `ohra.management`, `ohra.testkit` | shutdown phases, connections, the management endpoint, manual time |
 
 The cluster, singleton and sharding actors are actors under `/system`, so `ohra.actor.shop.system` covers all of them. `logging.getLogger("ohra.dead_letters").setLevel(logging.DEBUG)` shows every dead letter; `logging.getLogger("ohra.actor.shop.system").setLevel(logging.WARNING)` quiets the cluster.
+
+#### Values on every record
+
+A transaction id is most useful on every record made for that transaction, not only on the ones you remembered to put it in. `Behaviors.with_mdc` sets such values (slf4j calls them the mapped diagnostic context, the MDC) while an actor handles a message, and an `MdcFilter` on a logging handler puts them on each record. That includes the records of the libraries the actor calls:
+
+```python
+import logging
+from dataclasses import dataclass
+
+from ohra import MdcFilter
+
+
+@dataclass(frozen=True)
+class Order:
+    tx_id: str
+    item: str
+
+
+def order_mdc(order: Order) -> dict[str, str]:
+    return {"txId": order.tx_id}
+
+
+@Behaviors.with_mdc({"service": "orders"}, order_mdc)
+@Behaviors.receive
+def orders(ctx: ActorContext[Order], order: Order) -> Behavior[Order]:
+    ctx.log.info("ordered %s", order.item)
+    return Behaviors.same
+
+
+def log_with_mdc() -> None:
+    handler = logging.StreamHandler()
+    handler.addFilter(MdcFilter())
+    line = "%(levelname)s [%(service)s %(txId)s] %(message)s"
+    handler.setFormatter(logging.Formatter(line, defaults={"service": "-", "txId": "-"}))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
+```
+
+After `log_with_mdc()`, sending `Order("t-1", "tea")` to `orders` logs `INFO [orders t-1] ordered tea`.
+
+- **The values.** The first argument is on the records made while the actor starts, restarts, or handles a message or a signal. The function's result is added while its message is handled, and wins where both have a key. Either may be left out: `with_mdc({"service": "orders"})`, or `with_mdc(mdc_for_message=order_mdc)`. Write the function with a `def`, as here: a type checker cannot tell what a bare lambda takes. `message_class` limits the messages, as in the other combinators.
+- **The filter goes on a handler,** not on a logger: Python does not run a logger's filters on the records of its child loggers. With a `QueueHandler`, put it on that handler, since the listener's thread has no values to copy.
+- **On the record.** Each key becomes an attribute, so a format can use `%(txId)s`; `defaults` covers the records that have none. `record.mdc` holds all of them as a dict. A key that a record already uses, such as `name` or `message`, is only there.
+- **Two in a stack.** The outermost `with_mdc` applies. When a handler returns a behavior wrapped in another one, that one replaces it.
+- **Work started in a handler,** by `ctx.pipe_to_self` or `asyncio.create_task`, keeps the values of the message that started it, for as long as it runs. A child actor or a stream does not: a child has only what its own `with_mdc` sets.
+- **Messages that waited.** A message replayed from a stash is logged with the values of the message that caused the replay, and one that waited for a backoff restart with the first argument's only, when the `with_mdc` is outside the `supervise`. What a persisted actor does when its store answers is logged without any values: building the behavior from the state, the `then_run` effects, and the commands that waited for the recovery or for a write. In a busy actor that is many of its commands, so put the id in their log messages too.
 
 ### Runtime model
 

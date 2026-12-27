@@ -178,6 +178,7 @@ from .management import Management, ManagementSettings
 from .management.bootstrap import ClusterBootstrap, ClusterBootstrapSettings
 from .management.kubernetes import KubernetesApiServiceDiscovery, KubernetesApiSettings
 from .management.health import HealthCheckSettings
+from .mdc import MdcFilter
 from .patterns import (
     AskTimeoutError,
     Replyable,
@@ -352,6 +353,7 @@ __all__ = [
     "MailboxOverflowError",
     "MailboxSelector",
     "Materializer",
+    "MdcFilter",
     "Member",
     "MemberDowned",
     "MemberEvent",

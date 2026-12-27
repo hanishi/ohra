@@ -362,7 +362,7 @@ def _saved(token: object, result: Try[None]) -> Any:
 
 def _hand_over[T](held: Held, behavior: Behavior[T]) -> Behavior[T]:
     """Become ``behavior``: the held signals first, then the stash, then the stop if one came."""
-    return Unstash(held.stash, behavior, tuple(held.signals), held.poisoned, held)
+    return Unstash(held.stash, behavior, held)
 
 
 def _holding[T](

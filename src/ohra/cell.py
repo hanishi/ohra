@@ -176,8 +176,8 @@ class _Supervisor[T](Behavior[T]):
     attempt: int = 0
     stash: deque[Any] | None = None
     token: object = field(default_factory=object)
-    # what a failed store call held, for the backoff restart: apart from ``stash``, as it goes
-    # below the new incarnation's interceptors
+    # what a failed store call held, until _carry has handed it over: apart from ``stash``, as it
+    # goes below the new incarnation's interceptors
     held: Held | None = None
 
 
@@ -377,6 +377,17 @@ def _held_by(b: Behavior[Any] | None) -> Holding[Any] | None:
     while isinstance(b, _Supervisor):
         b = _uncovered(b.inner)
     return b if isinstance(b, Holding) else None
+
+
+def _held_in(b: Behavior[Any] | None) -> Held | None:
+    """What a store call held, wherever it is now: with a supervisor that has not handed it over
+    yet, or in the Holding under them."""
+    b = _uncovered(b)
+    while isinstance(b, _Supervisor):
+        if b.held is not None:
+            return b.held
+        b = _uncovered(b.inner)
+    return b.held if isinstance(b, Holding) else None
 
 
 def _rewrap[T](sup: _Supervisor[T], b: Behavior[T]) -> Behavior[T]:
@@ -960,32 +971,30 @@ class ActorCell[T]:
 
     async def _unstash(self, b: Behavior[T], u: Unstash[T]) -> Behavior[T]:
         replay = self._replays[-1] if self._replays else None
-        if (
-            replay is not None
-            and replay.msgs is u.messages
-            and not u.signals
-            and not u.stop_after
-            and u.held is None
-        ):
+        if replay is not None and replay.msgs is u.messages and u.held is None:
             # a replayed message unstashes again from the buffer being replayed: the replay in
             # progress takes this window next, before the rest of its own (see _replay)
             replay.windows.append(_Window(u.messages, u.count, u.wrap))
             return b
         if u.held is not None:
             u.held.answered = b  # what a resume during the replay below goes back to
-        self._replays.append(None)  # an unstash from a signal here does not join an outer replay
-        try:
-            for sig in u.signals:
-                if isinstance(b, Stopped):
-                    break
-                b = await self._signal(b, sig)
-        finally:
-            self._replays.pop()
+            signals = u.held.signals
+            # an unstash from a signal here does not join an outer replay
+            self._replays.append(None)
+            try:
+                while signals and not isinstance(b, Stopped):
+                    b = await self._signal(b, signals.pop(0))
+            finally:
+                self._replays.pop()
         b = await self._replay(b, u.messages, u.count, u.wrap)
-        if u.stop_after and not isinstance(b, Stopped):
-            self._poisoned = True
-            self._user.appendleft(_POISON)
+        if u.held is not None and u.held.poisoned and not isinstance(b, Stopped):
+            self._stop_next()
         return b
+
+    def _stop_next(self) -> None:
+        """A stop before anything else in the mailbox."""
+        self._poisoned = True
+        self._user.appendleft(_POISON)
 
     async def _poison(self, b: Behavior[T]) -> Behavior[T]:
         """A stop after the messages ahead of it. A backoff stashes it behind them, as Pekko's
@@ -1159,10 +1168,16 @@ class ActorCell[T]:
             if item is PostStop or item is PreRestart:
                 raise
             # a failing recovery is a failing start, as when recover's load ran in a setup
-            held = _uncovered(sup.inner)
-            starting = isinstance(held, Holding) and held.held.recovery_failed
-            answer = isinstance(item, StoreAnswer)
-            return await self._on_failure(sup, e, during_start=starting, store_answer=answer)
+            holding = _held_by(sup.inner)
+            starting = holding is not None and holding.held.recovery_failed
+            held = _held_in(sup.inner)
+            if isinstance(sup.template.strategy, Resume) and not isinstance(item, StoreAnswer):
+                # an interceptor may fail on another message during the store call: then, as in
+                # Pekko, only that message is dropped, and the Holding waits on for its answer
+                if holding is not None:
+                    holding = held = None
+            nb = await self._on_failure(sup, e, during_start=starting, holding=holding)
+            return nb if held is None else await self._carry(held, nb)
         if nb is SAME or nb is UNHANDLED:
             return nb
         return _rewrap(sup, nb)
@@ -1172,30 +1187,27 @@ class ActorCell[T]:
         sup: _Supervisor[T],
         e: Exception,
         during_start: bool = False,
-        store_answer: bool = False,
+        holding: Holding[Any] | None = None,
     ) -> Behavior[T]:
+        """What ``sup`` becomes after ``e``. The caller hands over what a store call held, with
+        _carry; ``holding`` is the Holding that a resume ends."""
         strategy = sup.template.strategy
         now = asyncio.get_running_loop().time()
         match strategy:
             case Resume():
                 if during_start:
                     raise e
-                held = _uncovered(sup.inner)
-                # an interceptor may fail on another message during the store call: then, as in
-                # Pekko, only that message is dropped, and the Holding waits on for its answer
-                if store_answer and isinstance(held, Holding):
-                    # carry on with the behavior built once the store answered, or, if the store
-                    # call itself failed, the one from before it; it gets what came meanwhile
-                    h = held.held
-                    resumed = h.answered if h.answered is not None else held.visible
-                    if resumed is None:
-                        raise e
-                    back = Unstash(h.stash, resumed, tuple(h.signals), h.poisoned)
+                if holding is None:
                     self.log.warning("resuming after %r", e)
-                    resumed = await self._unstash(resumed, back)
-                    return _rewrap(sup, await self._reintercept(sup.inner, resumed))
+                    return sup
+                # carry on with the behavior built once the store answered, or, if the store call
+                # itself failed, the one from before it
+                answered = holding.held.answered
+                resumed = answered if answered is not None else holding.visible
+                if resumed is None:
+                    raise e
                 self.log.warning("resuming after %r", e)
-                return sup
+                return await self._reintercept(sup, resumed)
             case Stop():
                 raise e
             case Restart(max_restarts=max_restarts, within=within, stop_children=stop_children):
@@ -1208,27 +1220,18 @@ class ActorCell[T]:
                     raise e
                 sup.restarts.append(now)
                 self.log.warning("restarting after %r", e)
-                held = _uncovered(sup.inner)
                 await self._pre_restart(sup)
                 if stop_children:
                     await self._stop_children()
-                inner = await self._start(sup.template.initial)
-                if isinstance(held, Holding):  # what came during the failed store call
-                    inner = await self._carry(held.held, inner, held.held.poisoned)
-                return _rewrap(sup, inner)
+                return _rewrap(sup, await self._start(sup.template.initial))
             case Backoff():
                 if 0 <= strategy.max_restarts <= sup.attempt:
                     raise e
-                held = _uncovered(sup.inner)
                 await self._pre_restart(sup)
                 await self._stop_children()
                 sup.inner = None
                 if sup.stash is None:
                     sup.stash = deque()
-                if isinstance(held, Holding):  # what came during the failed store call
-                    sup.held = held.held  # carried at the restart, before the stash
-                    if held.held.poisoned:  # the stop came before what the stash gets meanwhile
-                        sup.stash.appendleft(_POISON)
                 delay = strategy.delay(sup.attempt, random.random())
                 sup.attempt += 1
                 self.log.warning("restarting in %.3fs after %r", delay, e)
@@ -1237,24 +1240,43 @@ class ActorCell[T]:
             case _:
                 raise e
 
-    async def _carry(self, h: Held, inner: Behavior[T], stop_after: bool) -> Behavior[T]:
-        """What a failed store call held, signals first, to the restarted ``inner``: below its
-        interceptors, which may change the message type and saw these once already, then
-        wrapped in them again, as a resume does."""
-        if isinstance(inner, Stopped):
-            return inner
-        core = cast(Behavior[T], _uncovered(inner))
-        carried = Unstash(h.stash, core, tuple(h.signals), stop_after)
-        h.signals.clear()  # handed over: a retry after a failing carry does not repeat them
-        return await self._reintercept(inner, await self._unstash(core, carried))
+    async def _carry(self, h: Held, b: Behavior[T]) -> Behavior[T]:
+        """What a failed store call held, signals first, to ``b``, the behavior after the failure:
+        below its interceptors, which may change the message type and saw these once already, and
+        under its supervisors. One that fails here goes to its supervisor as any other, and the
+        rest goes on, as in Pekko's restartCompleted."""
+        if isinstance(b, _Interceptor):
+            w = cast(_Interceptor[T, Any], b)
+            return await self._intercepted(w, await self._carry(h, w.inner))
+        if not isinstance(b, _Supervisor):
+            return await self._unstash(b, Unstash(h.stash, b, held=h))
+        sup = b
+        # until it is handed over, for a supervisor further out, or for _finish's dead letters
+        sup.held = h
+        while sup.inner is not None:
+            try:
+                inner = await self._carry(h, sup.inner)
+            except sup.template.exc_type as e:
+                nb = await self._on_failure(sup, e)
+                if nb is not sup:  # stopped, or replaced by one for the same type further in
+                    return await self._carry(h, nb)
+            else:
+                sup.held = None
+                return _rewrap(sup, inner)
+        if h.poisoned and sup.stash is not None:  # a backoff: the restart carries h, then the stop
+            h.poisoned = False
+            sup.stash.append(_POISON)
+        return sup
 
     async def _reintercept(self, b: Behavior[T] | None, resumed: Behavior[Any]) -> Behavior[T]:
-        """``resumed`` in place of the Holding under ``b``'s interceptors, which wrap it again,
-        as each does a behavior its inner returned. They saw the held messages once already."""
-        if not isinstance(b, _Interceptor):
-            return cast(Behavior[T], resumed)
-        w = cast(_Interceptor[T, Any], b)
-        return await self._intercepted(w, await self._reintercept(w.inner, resumed))
+        """``resumed`` in place of the Holding under ``b``'s supervisors and interceptors, which
+        wrap it again, as each does a behavior its inner returned."""
+        if isinstance(b, _Supervisor):
+            return _rewrap(b, await self._reintercept(b.inner, resumed))
+        if isinstance(b, _Interceptor):
+            w = cast(_Interceptor[T, Any], b)
+            return await self._intercepted(w, await self._reintercept(w.inner, resumed))
+        return cast(Behavior[T], resumed)
 
     def _schedule_sys(self, key: object, delay: float, msg: Signal) -> None:
         """Send ``msg`` to this actor as a system message after ``delay``, in place of a pending
@@ -1282,19 +1304,23 @@ class ActorCell[T]:
         stash, sup.stash = sup.stash or deque(), None
         try:
             try:
-                inner = await self._start(sup.template.initial)
-                if sup.held is not None:  # carried before the stash, which came after it
-                    inner = await self._carry(sup.held, inner, False)  # the stop is in the stash
-                    # only now: if the carry fails, what it did not reach waits in sup.held for
-                    # the next restart, or for _finish's dead letters
-                    sup.held = None
+                b = _rewrap(sup, await self._start(sup.template.initial))
             except sup.template.exc_type as e:
-                sup.stash, stash = stash, deque[Any]()  # backing off again: the stash goes back
-                return await self._on_failure(sup, e, during_start=False)
-            return await self._replay(_rewrap(sup, inner), stash)
+                b = await self._on_failure(sup, e)  # backing off again: it stashes the stash
+            else:
+                if sup.held is not None:  # carried before the stash, which came after it
+                    b = await self._carry(sup.held, b)
+            return await self._replay(b, stash)
         except BaseException:
-            self._dead_letters(stash)  # the actor fails: what the restart didn't reach
+            self._abandon(stash)  # what the restart didn't reach
             raise
+
+    def _abandon(self, stash: deque[Any]) -> None:
+        """A backoff's stash that no restart will replay becomes dead letters. A stop in it still
+        holds: a supervisor further out may go on."""
+        if _POISON in stash:
+            self._stop_next()
+        self._dead_letters(stash)
 
     async def _pre_restart(self, sup: _Supervisor[T]) -> None:
         self.timers.cancel_all()  # as Pekko's RestartSupervisor: timers do not survive a restart
@@ -1304,6 +1330,9 @@ class ActorCell[T]:
             await self._signal(sup.inner, PreRestart)
         except Exception:
             self.log.exception("PreRestart handler failed")
+        backing_off = _backing_off(sup.inner)  # a supervisor further in, which goes with it
+        if backing_off is not None and backing_off.stash is not None:
+            self._abandon(backing_off.stash)
 
     async def _stop_children(self) -> None:
         kids = list(self.children.values())
@@ -1343,12 +1372,10 @@ class ActorCell[T]:
             if isinstance(m, _Watch):
                 self.watched_by.setdefault(m.watchee, set()).add(m.watcher)
         self._sys = None
-        holding = _held_by(self._last_live)
-        for m in holding.held.stash if holding is not None else ():
-            self.system.dead_letter(m, self.ref)  # commands stashed during a store call
+        held = _held_in(self._last_live)
+        if held is not None:
+            self._dead_letters(held.stash)  # commands stashed during a store call
         backing_off = _backing_off(self._last_live)
-        if backing_off is not None and backing_off.held is not None:
-            self._dead_letters(backing_off.held.stash)  # held by a store call that failed
         if backing_off is not None and backing_off.stash is not None:
             self._dead_letters(backing_off.stash)  # messages stashed during a backoff
         self._dead_letters(self._user)

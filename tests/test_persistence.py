@@ -1006,6 +1006,8 @@ def watching_counter(
                     case Add(n, reply_to):
                         nb = counting(total + n)
                         return nb if reply_to is None else nb.then_reply(reply_to, total + n)
+                    case Boom():
+                        raise ValueError("boom")
                     case _:
                         pass
                 return Behaviors.same
@@ -1298,3 +1300,316 @@ async def test_a_child_with_its_parents_id_does_not_wait_for_the_parents_write()
         await eventually(lambda: stuck.events == ["saving"])
         ref.tell(Get(probe.ref))
         assert await probe.receive_message() == 5
+
+
+# --- a store call under nested supervisors -------------------------------------------------------
+
+OUTER = {
+    "restart": SupervisorStrategy.restart(),
+    "backoff": SupervisorStrategy.restart_with_backoff(0.01, 0.01, 0),
+    "resume": SupervisorStrategy.resume(),
+}
+outer_strategies = pytest.mark.parametrize("outer", OUTER.values(), ids=OUTER)
+inner_strategies = pytest.mark.parametrize("inner", OUTER.values(), ids=OUTER)
+
+
+def nested(
+    b: Behavior[Any], inner: SupervisorStrategy, outer: SupervisorStrategy
+) -> Behavior[Any]:
+    """``b`` under ``inner`` for ValueError, which Boom raises, under ``outer`` for OSError, which
+    a failing store raises."""
+    return Behaviors.supervise(Behaviors.supervise(b).on_failure(inner, ValueError)).on_failure(
+        outer, OSError
+    )
+
+
+@outer_strategies
+async def test_an_outer_supervisor_keeps_what_a_failed_write_held(outer: SupervisorStrategy):
+    store = GatedFailingStore()
+    b = nested(counter(store, []).recover("c", empty=0), SupervisorStrategy.restart(), outer)
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        ref = testkit.spawn(b)
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.events == ["saving"])
+        ref.tell(Add(2, probe.ref))  # held
+        await asyncio.sleep(0.01)
+        store.gate.set()  # the write fails, which only the outer supervisor handles
+        assert await probe.receive_message() == 2
+        ref.tell(Add(3, probe.ref))
+        assert await probe.receive_message() == 5
+
+
+@outer_strategies
+async def test_an_after_pending_stop_survives_a_failed_write_under_an_outer_supervisor(
+    outer: SupervisorStrategy,
+):
+    store, events = GatedFailingStore(), []
+    b = nested(counter(store, []).recover("c", empty=0), SupervisorStrategy.restart(), outer)
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        parent = testkit.spawn(stopper(b, events))
+        parent.tell(Add(1, probe.ref))
+        await eventually(lambda: store.events == ["saving"])
+        parent.tell(Add(2, probe.ref))
+        parent.tell(StopChild())
+        await asyncio.sleep(0.01)
+        store.gate.set()
+        assert await probe.receive_message() == 2
+        await eventually(lambda: events == ["terminated"])
+
+
+@outer_strategies
+async def test_a_terminated_held_during_a_failed_write_survives_under_an_outer_supervisor(
+    outer: SupervisorStrategy,
+):
+    store = GatedFailingStore()
+    async with ActorTestKit() as testkit:
+        gone: TestProbe[ActorRef[object]] = testkit.create_test_probe()
+        peer = testkit.spawn(Behaviors.ignore)
+        b = nested(watching_counter(store, gone), SupervisorStrategy.restart(), outer)
+        ref = testkit.spawn(b)
+        ref.tell(WatchPeer(peer))
+        ref.tell(Add(1))
+        await eventually(lambda: store.events == ["saving"])
+        await testkit.stop(peer)  # its Terminated is held behind the write
+        store.gate.set()
+        assert await gone.receive_message() == peer
+
+
+@outer_strategies
+async def test_an_interceptor_between_two_supervisors_sees_a_held_command_once(
+    outer: SupervisorStrategy,
+):
+    store, seen = GatedFailingStore(), []
+
+    class Record(BehaviorInterceptor[Any, Any]):
+        async def around_receive(
+            self, ctx: ActorContext[Any], msg: Any, target: ReceiveTarget[Any]
+        ) -> Behavior[Any]:
+            seen.append(msg.n)
+            return await target(ctx, msg)
+
+    inner = Behaviors.supervise(counter(store, []).recover("c", empty=0)).on_failure(
+        SupervisorStrategy.restart(), ValueError
+    )
+    between = Behaviors.intercept(Record)(inner)
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        ref = testkit.spawn(Behaviors.supervise(between).on_failure(outer, OSError))
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.events == ["saving"])
+        ref.tell(Add(2, probe.ref))
+        await asyncio.sleep(0.01)
+        store.gate.set()
+        assert await probe.receive_message() == 2
+        ref.tell(Add(3, probe.ref))
+        assert await probe.receive_message() == 5
+    assert seen == [1, 2, 3]
+
+
+@outer_strategies
+@inner_strategies
+async def test_a_held_command_that_fails_goes_to_the_supervisor_for_it(
+    inner: SupervisorStrategy, outer: SupervisorStrategy
+):
+    store = GatedFailingStore()
+    b = nested(counter(store, []).recover("c", empty=0), inner, outer)
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        ref = testkit.spawn(b)
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.events == ["saving"])
+        for msg in (Boom(), Boom(), Add(2, probe.ref)):  # held
+            ref.tell(msg)
+        await asyncio.sleep(0.01)
+        store.gate.set()
+        assert await probe.receive_message() == 2
+
+
+@outer_strategies
+async def test_an_outer_supervisor_keeps_the_rest_when_a_held_command_fails(
+    outer: SupervisorStrategy,
+):
+    store = GatedStore()  # the write succeeds; Boom fails when replayed after it
+    b = Behaviors.supervise(
+        Behaviors.supervise(counter(store, []).recover("c", empty=0)).on_failure(
+            SupervisorStrategy.restart(), OSError
+        )
+    ).on_failure(outer, ValueError)
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        ref = testkit.spawn(b)
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.events == ["saving"])
+        for msg in (Boom(), Boom(), Add(2, probe.ref)):
+            ref.tell(msg)
+        await asyncio.sleep(0.01)
+        store.gate.set()
+        assert await probe.receive_messages(2) == [1, 3]
+
+
+@outer_strategies
+async def test_one_supervisor_handles_each_held_command_that_fails(outer: SupervisorStrategy):
+    store = GatedStore()
+    b = Behaviors.supervise(counter(store, []).recover("c", empty=0)).on_failure(outer)
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        ref = testkit.spawn(b)
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.events == ["saving"])
+        for msg in (Boom(), Boom(), Add(2, probe.ref)):
+            ref.tell(msg)
+        await asyncio.sleep(0.01)
+        store.gate.set()
+        assert await probe.receive_messages(2) == [1, 3]
+
+
+async def test_a_resume_delivers_a_held_terminated_once():
+    store = GatedStore()
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        gone: TestProbe[ActorRef[object]] = testkit.create_test_probe()
+        peer = testkit.spawn(Behaviors.ignore)
+        b = Behaviors.supervise(watching_counter(store, gone))
+        ref = testkit.spawn(b.on_failure(SupervisorStrategy.resume()))
+        ref.tell(WatchPeer(peer))
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.events == ["saving"])
+        await testkit.stop(peer)  # its Terminated is held
+        ref.tell(Boom())  # fails after the Terminated was delivered
+        ref.tell(Add(2, probe.ref))
+        await asyncio.sleep(0.01)
+        store.gate.set()
+        assert await probe.receive_messages(2) == [1, 3]
+        assert await gone.receive_message() == peer
+        await gone.expect_no_message(0.05)
+
+
+@pytest.mark.parametrize("inner", [OUTER["restart"], OUTER["resume"]], ids=["restart", "resume"])
+async def test_thousands_of_held_commands_may_fail(inner: SupervisorStrategy):
+    store = GatedStore()
+    b = nested(counter(store, []).recover("c", empty=0), inner, SupervisorStrategy.stop())
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        ref = testkit.spawn(b)
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.events == ["saving"])
+        for _ in range(2000):
+            ref.tell(Boom())
+        ref.tell(Add(2, probe.ref))
+        await asyncio.sleep(0.05)
+        store.gate.set()
+        assert await probe.receive_messages(2, 20) == [1, 3]
+
+
+async def test_an_outer_resume_waits_on_for_the_write_when_an_interceptor_fails():
+    store = GatedStore()
+    actor = Behaviors.intercept(FailOutside)(counter(store, []).recover("c", empty=0))
+    inner = Behaviors.supervise(actor).on_failure(SupervisorStrategy.restart(), OSError)
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        ref = testkit.spawn(
+            Behaviors.supervise(inner).on_failure(SupervisorStrategy.resume(), ValueError)
+        )
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.events == ["saving"])
+        ref.tell(Boom())  # fails in the interceptor, with the write in flight
+        ref.tell(Add(2, probe.ref))
+        await asyncio.sleep(0.01)
+        store.gate.set()
+        assert await probe.receive_messages(2) == [1, 3]
+
+
+async def test_held_commands_are_dead_letters_when_one_fails_the_actor():
+    store, starts = GatedFailingStore(), 0
+
+    @Behaviors.setup
+    def incarnation(_ctx: ActorContext[Any]) -> Behavior[Any]:
+        nonlocal starts
+        starts += 1
+        if starts > 1:  # an incarnation that does not recover, and fails on what it is given
+            return Behaviors.receive_message(lambda _m: 1 / 0)
+        return counter(store, []).recover("c", empty=0)
+
+    b = nested(incarnation, SupervisorStrategy.restart(), SupervisorStrategy.restart())
+    async with ActorTestKit() as testkit:
+        dead = testkit.create_dead_letter_probe()
+        ref = testkit.spawn(b)
+        ref.tell(Add(1))
+        await eventually(lambda: store.events == ["saving"])
+        ref.tell(Add(2))
+        ref.tell(Add(3))
+        await asyncio.sleep(0.01)
+        store.gate.set()  # Add(2) fails with what no supervisor handles
+        assert (await dead.receive_message()).message == Add(3)
+        await dead.expect_no_message(0.05)
+
+
+async def test_a_failing_load_under_an_outer_restart_fails_the_actor_instead_of_spinning():
+    store, seen = DownStore(), []
+    b = nested(
+        counter(store, []).recover("c", empty=0),
+        SupervisorStrategy.restart(),
+        SupervisorStrategy.restart(),
+    )
+    async with ActorTestKit() as testkit:
+        testkit.spawn(failures(b, seen))
+        await eventually(lambda: bool(seen))
+    assert isinstance(seen[0], OSError)
+
+
+@pytest.mark.parametrize("outer", [OUTER["restart"], OUTER["backoff"]], ids=["restart", "backoff"])
+async def test_an_inner_backoff_whose_restart_fails_hands_what_it_held_to_the_outer_supervisor(
+    outer: SupervisorStrategy,
+):
+    store, starts, events = GatedFailingStore(), 0, []
+
+    @Behaviors.setup
+    def incarnation(_ctx: ActorContext[Any]) -> Behavior[Any]:
+        nonlocal starts
+        starts += 1
+        if starts == 2:
+            raise ValueError("no start")
+        return counter(store, []).recover("c", empty=0)
+
+    inner = Behaviors.supervise(incarnation).on_failure(OUTER["backoff"], OSError)
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        b = Behaviors.supervise(inner).on_failure(outer, ValueError)
+        ref = testkit.spawn(stopper(b, events))
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.events == ["saving"])
+        ref.tell(Add(2, probe.ref))
+        ref.tell(StopChild())
+        await asyncio.sleep(0.01)
+        store.gate.set()
+        assert await probe.receive_message() == 2
+        await eventually(lambda: events == ["terminated"])
+
+
+@pytest.mark.parametrize("outer", [OUTER["restart"], OUTER["backoff"]], ids=["restart", "backoff"])
+async def test_an_outer_restart_during_an_inner_backoff_dead_letters_its_stash_and_still_stops(
+    outer: SupervisorStrategy, caplog: pytest.LogCaptureFixture
+):
+    store, events = GatedFailingStore(), []
+    slow = SupervisorStrategy.restart_with_backoff(60, 60, 0)  # the outer restart comes first
+    inner = Behaviors.supervise(counter(store, []).recover("c", empty=0)).on_failure(slow, OSError)
+    b = Behaviors.supervise(Behaviors.intercept(FailOutside)(inner)).on_failure(outer, ValueError)
+    async with ActorTestKit() as testkit:
+        probe: TestProbe[int] = testkit.create_test_probe()
+        dead = testkit.create_dead_letter_probe()
+        ref = testkit.spawn(stopper(b, events))
+        ref.tell(Add(1, probe.ref))
+        await eventually(lambda: store.events == ["saving"])
+        ref.tell(Add(2, probe.ref))
+        ref.tell(StopChild())  # held too, and in the backoff's stash after the failure
+        store.gate.set()
+        await eventually(lambda: "restarting in" in caplog.text)
+        stashed = Add(3, probe.ref)
+        ref.tell(stashed)
+        ref.tell(Boom())  # fails in the interceptor
+        assert await probe.receive_message() == 2
+        await eventually(lambda: events == ["terminated"])
+        assert (await dead.receive_message()).message == stashed
+        await dead.expect_no_message(0.05)

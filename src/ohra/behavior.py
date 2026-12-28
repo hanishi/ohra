@@ -81,14 +81,12 @@ class WithTimers[T](Behavior[T]):
 class Unstash[T](Behavior[T]):
     """Returned by StashBuffer.unstash_all and unstash: the runtime replays ``messages`` into
     ``behavior``.
-    Persistence also uses it to hand over what it held during a store call: ``signals`` are
-    delivered first, and ``stop_after`` stops the actor once the replay is done, as an
-    ``after_pending`` stop would have."""
+    Persistence also uses it to hand over what it ``held`` during a store call: its signals are
+    delivered first, each once, and if a stop came, the actor stops once the replay is done, as
+    an ``after_pending`` stop would have it."""
 
     messages: deque[T]
     behavior: Behavior[T]
-    signals: tuple[Signal, ...] = ()
-    stop_after: bool = False
     held: Held | None = None
     count: int | None = None  # replay at most this many (StashBuffer.unstash); None is all
     wrap: Callable[[Any], Any] | None = None  # applied to each user message replayed
@@ -105,8 +103,8 @@ class StoreAnswer:
 class Held:
     """What a Holding keeps until its store call answers: the stashed commands, the signals,
     whether an ``after_pending`` stop came (Pekko's receivedPoisonPill), whether the recovery
-    itself failed, which supervision treats as a failing start, and the behavior it handed over
-    to once the store answered, as the runtime started it, which a ``resume`` keeps."""
+    itself failed, which supervision treats as a failing start, and the behavior it was last
+    handed over to, as the runtime started it, which a ``resume`` keeps."""
 
     stash: deque[Any]
     signals: list[Signal]

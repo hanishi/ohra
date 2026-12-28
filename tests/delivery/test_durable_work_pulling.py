@@ -6,9 +6,10 @@ from firing. As Pekko's ``assertState``, the stored state is compared without it
 qualifiers, which are the child producer controllers' random names; Pekko's compares the
 unconfirmed messages with themselves, so the expected unconfirmed messages here are the ones
 actually stored. Two tests cover a worker that leaves while a job is being stored for it, where
-ohra asks the producer again for a job from the producer and Pekko does not. The last one, ohra's
-own, has a store time out while a later one completes: ohra stores one job at a time, where
-Pekko's controller fails because the queue never acknowledges the retry."""
+ohra asks the producer again for a job from the producer and Pekko does not. The last three are
+ohra's own. In one, a store times out while a later one completes: ohra stores one job at a time,
+where Pekko's controller fails because the queue never acknowledges the retry. The other two start
+with more unconfirmed jobs than ``buffer_size``, where Pekko's controller fails on every start."""
 
 from __future__ import annotations
 
@@ -444,3 +445,61 @@ async def test_a_store_that_times_out_while_another_completes_keeps_the_controll
         worker2.stop()
         await await_workers_registered(testkit, controller, 0)
         await testkit.stop(controller)
+
+
+def spawn_controller_with_unconfirmed(testkit: ActorTestKit, count: int) -> ActorRef[Command]:
+    """A controller with a ``buffer_size`` of 2, on a queue with ``count`` unconfirmed jobs."""
+    initial: State[support.Job] = State(
+        current_seq_nr=count + 1,
+        highest_confirmed_seq_nr=0,
+        confirmed_seq_nr={},
+        unconfirmed=tuple(sent(n, f"msg-{n}", False) for n in range(1, count + 1)),
+    )
+    behavior: Behavior[Command] = WorkPullingProducerController.apply(
+        PRODUCER_ID,
+        WORKER_SERVICE_KEY,
+        support.test_durable_producer_queue(0.0, [initial]),
+        WorkPullingProducerController.Settings(buffer_size=2),
+    )
+    return testkit.spawn(behavior)
+
+
+async def test_starts_with_more_unconfirmed_than_buffer_size_and_asks_the_producer_after() -> None:
+    async with kit() as (testkit, time):
+        controller = spawn_controller_with_unconfirmed(testkit, 5)
+        producer: TestProbe[RequestNext] = testkit.create_test_probe()
+        controller.tell(WorkPullingProducerController.Start(producer.ref))
+        worker1 = register_worker(testkit)
+        await await_workers_registered(testkit, controller, 1)
+
+        seq_msg1 = await expect_job(worker1, "msg-1")
+        await time.expect_no_message_for(0.1, producer)
+        seq_msg1.producer_controller.tell(Request(1, 4, True, False))
+        for n in range(2, 5):
+            await expect_job(worker1, f"msg-{n}")
+        await time.expect_no_message_for(0.1, producer)  # msg-5 still waits
+        seq_msg1.producer_controller.tell(Request(4, 10, True, False))
+        await expect_job(worker1, "msg-5")
+        (await producer.receive_message()).send_next_to.tell(Job("msg-6"))
+        await expect_job(worker1, "msg-6")
+
+        worker1.stop()
+        await await_workers_registered(testkit, controller, 0)
+        await testkit.stop(controller)
+
+
+async def test_buffer_size_still_bounds_the_jobs_on_top_of_the_loaded_unconfirmed() -> None:
+    async with kit() as (testkit, _time):
+        controller = spawn_controller_with_unconfirmed(testkit, 5)
+        producer: TestProbe[RequestNext] = testkit.create_test_probe()
+        reply_to: TestProbe[Done] = testkit.create_test_probe()
+        controller.tell(WorkPullingProducerController.Start(producer.ref))
+
+        await await_workers_registered(testkit, controller, 0)  # the queue is loaded
+
+        for n in (6, 7):
+            controller.tell(MessageWithConfirmation(Job(f"msg-{n}"), reply_to.ref))
+        await await_workers_registered(testkit, controller, 0)  # the controller lives
+
+        controller.tell(MessageWithConfirmation(Job("msg-8"), reply_to.ref))
+        await producer.expect_terminated(controller)

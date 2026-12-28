@@ -9,7 +9,8 @@ and a job goes to one of the workers that have asked for one, picked at random. 
 deregisters, its unconfirmed jobs go to the others. Jobs that no worker can take are stashed, up
 to ``buffer_size``; past that the controller fails. With a durable queue, the worker is picked
 before the job is stored, as the stored job names the worker it is sent to, and the unconfirmed
-jobs are loaded from the queue at start and sent again."""
+jobs are loaded from the queue at start and sent again, with room in the stash for them on top of
+``buffer_size``."""
 
 from __future__ import annotations
 
@@ -304,10 +305,21 @@ def _waiting_for_start(
 
         msg_adapter: ActorRef[Any] = ctx.message_adapter(adapt_msg)
         request_next = WorkPullingProducerController.RequestNext(msg_adapter, ctx.self)
-        active = _work_pulling_producer_controller_impl(
-            ctx, stash_buffer, producer_id, request_next, durable_queue, settings
-        )
-        return stash_buffer.unstash_all(active(_create_state(s.current_seq_nr, p)))
+
+        def with_new_stash(
+            new_stash_buffer: StashBuffer[_InternalCommand],
+        ) -> Behavior[_InternalCommand]:
+            stash_buffer.foreach(new_stash_buffer.stash)
+            active = _work_pulling_producer_controller_impl(
+                ctx, new_stash_buffer, producer_id, request_next, durable_queue, settings
+            )
+            return new_stash_buffer.unstash_all(active(_create_state(s.current_seq_nr, p)))
+
+        # Room for the loaded jobs on top of buffer_size: Apache Pekko's stash of buffer_size
+        # overflows on every start with more unconfirmed jobs than that.
+        # ponytail: each job sent replays the whole stash, as in Pekko, so draining n loaded jobs
+        # is O(n^2); keep them in a queue of their own if backlogs of many thousands matter
+        return Behaviors.with_stash(settings.buffer_size + len(s.unconfirmed), with_new_stash)
 
     @Behaviors.receive_message
     def on_message(msg: _InternalCommand) -> Behavior[_InternalCommand]:

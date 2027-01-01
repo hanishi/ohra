@@ -548,6 +548,16 @@ def writers(system: ActorSystem[Any]) -> list[asyncio.StreamWriter]:
     return [w for a in associations if (w := a._writer) is not None]  # pyright: ignore[reportPrivateUsage]
 
 
+def handshaken(system: ActorSystem[Any]) -> bool:
+    """It has associations, each with its connection open and its peer's uid known."""
+    remoting = system.remoting
+    assert remoting is not None
+    associations = remoting._associations.values()  # pyright: ignore[reportPrivateUsage]
+    return bool(associations) and all(
+        a.connected and a.state.unique_remote_address is not None for a in associations
+    )
+
+
 def unsent(system: ActorSystem[Any]) -> int:
     return sum(w.transport.get_write_buffer_size() for w in writers(system))
 
@@ -597,7 +607,8 @@ async def test_tells_to_a_peer_that_stopped_reading_are_dead_letters_past_the_bo
     ):
         remote = a.resolve(f"ohra://b@127.0.0.1:{port}/user")
         remote.tell(Greeted("first"))
-        await eventually(lambda: bool(writers(a)))
+        # the bound is for a connected peer: tells before the handshake is done are held instead
+        await eventually(lambda: handshaken(a))
         for _ in range(MAX_FRAME // 2**20 + 8):
             remote.tell(Greeted(MIB_ON_THE_WIRE))
         await eventually(lambda: any(isinstance(d.message, Greeted) for d in dead))

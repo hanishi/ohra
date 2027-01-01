@@ -5,7 +5,7 @@ FlushOnShutdownSpec (remote/src/test/scala/org/apache/pekko/remote/artery/)."""
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from ohra import (
@@ -18,9 +18,19 @@ from ohra import (
     remotable,
 )
 from ohra.ref import FunctionRef
-from ohra.remote import Direction, UniqueAddress
+from ohra.remote import Direction, RemoteSettings, UniqueAddress
 from ohra.remote.throttler import Blackhole, Throttler
 from tests.util import FAST_REMOTE, eventually, free_port
+
+# FAST_REMOTE, but a quarantined association is kept as long as by default. With FAST_REMOTE's
+# 0.2 s, a stalled event loop lets the stop timer cancel the connect to a restarted peer, and the
+# message is a dead letter; with its 0.5 s, a slow step lets the association be forgotten, and the
+# next one starts again at incarnation 1, not quarantined.
+PATIENT = replace(
+    FAST_REMOTE,
+    stop_quarantined_after_idle=RemoteSettings().stop_quarantined_after_idle,
+    remove_quarantined_association_after=RemoteSettings().remove_quarantined_association_after,
+)
 
 
 @remotable
@@ -50,12 +60,13 @@ def echo() -> Behavior[Flushed]:
 
 @asynccontextmanager
 async def node(
-    name: str, behavior: Behavior[Flushed] | None = None, port: int | None = None
+    name: str,
+    behavior: Behavior[Flushed] | None = None,
+    port: int | None = None,
+    remote: RemoteSettings = FAST_REMOTE,
 ) -> AsyncGenerator[ActorSystem[Flushed]]:
     address = ("127.0.0.1", port or free_port())
-    async with ActorSystem(
-        behavior or echo(), name, address=address, remote=FAST_REMOTE
-    ) as system:
+    async with ActorSystem(behavior or echo(), name, address=address, remote=remote) as system:
         yield system
 
 
@@ -84,7 +95,7 @@ async def test_messages_enqueued_before_shutdown_are_delivered():
 
 
 async def test_the_terminated_peer_is_quarantined_as_harmless():
-    async with node("b") as b:
+    async with node("b", remote=PATIENT) as b:
         assert b.remoting
         graceful: list[GracefulShutdownQuarantinedEvent] = []
         b.event_stream.tell(
@@ -122,7 +133,7 @@ async def test_flush_waits_at_most_shutdown_flush_timeout():
 
 async def test_a_node_restarted_after_graceful_shutdown_is_reachable():
     port = free_port()
-    async with node("b") as b:
+    async with node("b", remote=PATIENT) as b:
         assert b.remoting
         graceful: list[GracefulShutdownQuarantinedEvent] = []
         b.event_stream.tell(

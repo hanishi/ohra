@@ -18,9 +18,11 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, params
+from fastapi.responses import FileResponse
 
 from ..cluster.core import Cluster
 from ..cluster.sharding import ClusterSharding, ClusterShardingStats, GetClusterShardingStats
@@ -35,6 +37,8 @@ from .fastapi import Actors
 
 type Counts = dict[str, dict[str, int]]
 """The number of entities by node and shard."""
+
+PAGE = Path(__file__).with_name("cluster_view.html")
 
 _QUERY_TIMEOUT = 2.0
 _COUNTS_KEPT = 1.0
@@ -146,6 +150,10 @@ def cluster_view(actors: Actors[Any], *, dependencies: Sequence[params.Depends])
         if type_name not in types:
             raise HTTPException(404, f"Entity type [{type_name}] is not started on this node")
         return type_name
+
+    @router.get("/", include_in_schema=False)
+    async def page() -> FileResponse:
+        return FileResponse(PAGE, media_type="text/html")
 
     @router.get("/state")
     async def state(

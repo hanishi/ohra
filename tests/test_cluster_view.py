@@ -4,7 +4,10 @@ the page that draws them."""
 from __future__ import annotations
 
 import asyncio
+import shutil
+import subprocess
 from contextlib import AsyncExitStack
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -33,7 +36,7 @@ from ohra.cluster.sharding import (  # noqa: E402
     ShardRegionStats,
     shard_id_of,
 )
-from ohra.ext.cluster_view import cluster_view  # noqa: E402
+from ohra.ext.cluster_view import PAGE, cluster_view  # noqa: E402
 from ohra.management.kubernetes import KubernetesApiError, Pod  # noqa: E402
 from ohra.ref import FunctionRef  # noqa: E402
 
@@ -311,3 +314,36 @@ async def test_pods_are_left_out_when_they_cannot_be_trusted(
     async with on_kubernetes(p) as a, client(a) as http:
         await eventually(lambda: all_up(a, 1), timeout=5)
         assert (await state(http))["pods"] is None
+
+
+# --- the page ------------------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_the_page_functions():
+    root_dir = Path(__file__).resolve().parents[1]
+    subprocess.run(["node", "tests/cluster_view_check.mjs"], check=True, cwd=root_dir)
+
+
+async def test_the_page_is_served_behind_the_dependencies():
+    system = cast(Any, None)  # the page itself needs no cluster
+    async with client(system) as http:
+        response = await http.get("/cluster/")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/html")
+        assert response.text == PAGE.read_text(encoding="utf-8")
+        bare = await http.get("/cluster")  # its data is found relative to the slash
+        assert bare.status_code == 307 and bare.headers["location"].endswith("/cluster/")
+    async with client(system, Depends(refuse)) as http:
+        assert (await http.get("/cluster/")).status_code == 401
+
+
+def test_the_page_stands_alone():
+    """No other host, no absolute path (the app may be behind a prefix), and no HTML made from
+    data."""
+    page = PAGE.read_text(encoding="utf-8")
+    for banned in (
+        "http:", "https:", 'fetch("/', "fetch('/", "fetch(`/",
+        "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
+    ):  # fmt: skip
+        assert banned not in page

@@ -65,7 +65,7 @@ If you know Apache Pekko or Akka Typed, the names are the same in snake_case, an
 ```
 pip install ohra               # the library
 pip install 'ohra[numpy]'      # plus numpy, for ohra.ext.shm and the examples that use it
-pip install 'ohra[web]'        # plus FastAPI and uvicorn, for ohra.ext.fastapi and the fastapi_* examples
+pip install 'ohra[web]'        # plus FastAPI and uvicorn, for ohra.ext.fastapi, ohra.ext.cluster_view and the fastapi_* examples
 pip install 'ohra[postgres]'   # plus psycopg, for ohra.ext.postgres, the durable state store for clusters
 pip install 'ohra[torch]'      # plus PyTorch, for the purchase predictor example
 pip install 'ohra[numba]'      # plus numba, for compiled loops in threads and examples/stockouts.py
@@ -123,7 +123,7 @@ The `testkit` fixture gives each test its own actor system and shuts it down aft
 6. [Cluster singleton](https://github.com/hanishi/ohra/blob/main/docs/book/06-singleton.md): one actor on the oldest member, and the hand-over
 7. [Sharding](https://github.com/hanishi/ohra/blob/main/docs/book/07-sharding.md): regions, shards and the coordinator, in one process and across nodes
 8. [Management and Kubernetes](https://github.com/hanishi/ohra/blob/main/docs/book/08-management-and-kubernetes.md): health checks, bootstrap, discovery, running on Docker Desktop
-9. [FastAPI](https://github.com/hanishi/ohra/blob/main/docs/book/09-fastapi.md): the actor system owned by the app, routes that ask actors
+9. [FastAPI](https://github.com/hanishi/ohra/blob/main/docs/book/09-fastapi.md): the actor system owned by the app, routes that ask actors, a live page of the cluster
 10. [numpy and shared memory](https://github.com/hanishi/ohra/blob/main/docs/book/10-numpy-and-shared-memory.md): blocking work in a thread, loops compiled with numba, large arrays to another process without a copy
 11. [Putting it together](https://github.com/hanishi/ohra/blob/main/docs/book/11-putting-it-together.md): one cart request through every layer
 12. [Testing](https://github.com/hanishi/ohra/blob/main/docs/book/12-testing.md): the test kit, probes, manual time for timers, pytest fixtures

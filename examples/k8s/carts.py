@@ -14,18 +14,23 @@ shutdown, so the pod hands its carts off and leaves the cluster after it has sto
 DATABASE_URL is the Postgres database every pod reaches; sharding keeps one writer per cart, and
 the store's revision check catches anything else. Carts are stored as JSON, so `SELECT
 persistence_id, revision, convert_from(state_payload, 'UTF8') FROM durable_state` shows them.
+
+With CLUSTER_VIEW_PASSWORD set, /cluster/ is a live page of the pods and the carts on them. It asks
+for that password; any user name will do.
 """
 
 import json
 import os
+import secrets
 import sys
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
@@ -53,6 +58,7 @@ from ohra import (  # noqa: E402
     ask,
     remotable,
 )
+from ohra.ext.cluster_view import cluster_view  # noqa: E402
 from ohra.ext.fastapi import Actors  # noqa: E402
 from ohra.ext.postgres import PostgresStore  # noqa: E402
 
@@ -166,6 +172,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
 
 app = FastAPI(title="carts", lifespan=lifespan, exception_handlers=actors.exception_handlers)
+
+# --- the live page of the cluster, behind a password ---------------------------------------------
+
+VIEW_PASSWORD = os.environ.get("CLUSTER_VIEW_PASSWORD")
+
+
+def require_password(given: Annotated[HTTPBasicCredentials, Depends(HTTPBasic())]) -> None:
+    if not secrets.compare_digest(given.password.encode(), (VIEW_PASSWORD or "").encode()):
+        raise HTTPException(401, "wrong password", {"WWW-Authenticate": "Basic"})
+
+
+if VIEW_PASSWORD:  # without one there is no page
+    app.include_router(
+        cluster_view(actors, dependencies=[Depends(require_password)]), prefix="/cluster"
+    )
 
 # --- HTTP ----------------------------------------------------------------------------------------
 

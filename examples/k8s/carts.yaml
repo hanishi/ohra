@@ -9,6 +9,13 @@ stringData:
   password: carts-example-only   # an example; use your own secret outside a local cluster
 ---
 apiVersion: v1
+kind: Secret
+metadata:
+  name: carts-view               # the password of the cluster's live page, /cluster/
+stringData:
+  password: carts-example-only   # an example; use your own secret outside a local cluster
+---
+apiVersion: v1
 kind: Service
 metadata:
   name: postgres
@@ -142,6 +149,11 @@ spec:
                   key: password
             - name: DATABASE_URL
               value: postgresql://postgres:$(POSTGRES_PASSWORD)@postgres:5432/carts
+            - name: CLUSTER_VIEW_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: carts-view
+                  key: password
           readinessProbe:
             httpGet:
               path: /ready

@@ -213,11 +213,15 @@ curl localhost:8000/carts/alice          # the same items, now hosted_on another
 kubectl exec postgres-0 -- psql -U postgres -d carts -c \
   "SELECT persistence_id, revision, convert_from(state_payload, 'UTF8') FROM durable_state"   # one row per cart
 kubectl delete pod postgres-0             # the database restarts on its volume; the next requests reconnect
+open http://localhost:8000/cluster/        # the live page: any user name, password carts-example-only
+kubectl scale deploy/carts --replicas=5   # watch the page: the new pods join and take over carts
 curl -X DELETE localhost:8000/carts/alice   # checkout; the cart is then 404
 kubectl delete -f examples/k8s/carts.yaml   # the volume claim stays: kubectl delete pvc data-postgres-0 removes the carts
 ```
 
-uvicorn owns SIGTERM here: it stops taking requests first, then the app's lifespan exits and runs the coordinated shutdown, so a deleted pod has stopped serving before its carts hand off and it leaves. Sharding keeps one writer per cart, and the store's revision check catches anything else. Every pod reaches the same database, so the example runs the same on a cluster with several nodes. The password in the manifest's Secret is an example; replace it outside a local cluster.
+uvicorn owns SIGTERM here: it stops taking requests first, then the app's lifespan exits and runs the coordinated shutdown, so a deleted pod has stopped serving before its carts hand off and it leaves. Sharding keeps one writer per cart, and the store's revision check catches anything else. Every pod reaches the same database, so the example runs the same on a cluster with several nodes. The passwords in the manifest's Secrets are examples; replace them outside a local cluster.
+
+The page at `/cluster/` is [chapter 9](09-fastapi.md#a-live-page-of-the-cluster)'s `cluster_view`. Here it has the pods' names, and shows the pods that run but have not joined, since the discovery may list them.
 
 ---
 

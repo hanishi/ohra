@@ -18,6 +18,8 @@ from ohra.management.kubernetes import (
     KubernetesApiError,
     KubernetesApiServiceDiscovery,
     KubernetesApiSettings,
+    Pod,
+    pods,
     targets,
 )
 
@@ -58,6 +60,40 @@ def test_targets_tolerate_missing_fields():
         ]
     }
     assert targets(broken, "management", "ns", "d", True, None) == []
+
+
+def test_pods_keep_what_the_cluster_view_shows():
+    """The finished pods (Succeeded, Failed) and the malformed items are out; a terminating pod
+    stays, since it may still be a member."""
+    doc = {
+        "items": [
+            {
+                "metadata": {"name": "a"},
+                "spec": {"nodeName": "m1"},
+                "status": {
+                    "phase": "Running",
+                    "podIP": "10.1.0.5",
+                    "startTime": "2027-01-02T00:00:00Z",
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                    "containerStatuses": [{"restartCount": 2}, {"restartCount": 1}],
+                },
+            },
+            {
+                "metadata": {"name": "b", "deletionTimestamp": "x"},
+                "status": {"phase": "Running", "podIP": "10.1.0.6"},
+            },
+            {"metadata": {"name": "c"}, "status": {"phase": "Pending"}},
+            {"metadata": {"name": "done"}, "status": {"phase": "Succeeded"}},
+            {"metadata": {"name": "dead"}, "status": {"phase": "Failed"}},
+            {},
+            "junk",
+        ]
+    }
+    assert pods(doc) == [
+        Pod("a", "10.1.0.5", "Running", True, 3, "2027-01-02T00:00:00Z", "m1", False),
+        Pod("b", "10.1.0.6", "Running", False, 0, None, None, True),
+        Pod("c", None, "Pending", False, 0, None, None, False),
+    ]
 
 
 @pytest.fixture
@@ -175,6 +211,37 @@ async def test_lookup_fails_on_403_and_on_missing_env(
             await KubernetesApiServiceDiscovery(settings_in(tmp_path, tls)).lookup(
                 Lookup("svc"), 2.0
             )
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+async def test_discovery_lists_pods(
+    tmp_path: Path, tls: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+):
+    seen: list[tuple[str, str]] = []
+    server = await fake_api(tls, 200, json.dumps(PODS).encode(), seen)
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
+    monkeypatch.setenv("KUBERNETES_SERVICE_PORT", str(server.sockets[0].getsockname()[1]))
+    monkeypatch.delenv("KUBERNETES_NAMESPACE", raising=False)
+    try:
+        found = await KubernetesApiServiceDiscovery(settings_in(tmp_path, tls)).pods("svc", 2.0)
+        assert [p.ip for p in found] == ["10.1.0.5", "10.1.0.6", "10.1.0.7", "10.1.0.8", None]
+        assert seen == [("/api/v1/namespaces/ns/pods?labelSelector=app%3Dsvc", "Bearer t1")]
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+async def test_discovery_fails_to_list_pods_it_may_not_see(
+    tmp_path: Path, tls: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+):
+    server = await fake_api(tls, 403, b"{}", [])
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
+    monkeypatch.setenv("KUBERNETES_SERVICE_PORT", str(server.sockets[0].getsockname()[1]))
+    try:
+        with pytest.raises(KubernetesApiError, match="RBAC"):
+            await KubernetesApiServiceDiscovery(settings_in(tmp_path, tls)).pods("svc", 2.0)
     finally:
         server.close()
         await server.wait_closed()

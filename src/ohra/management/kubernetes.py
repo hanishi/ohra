@@ -8,7 +8,7 @@ import json
 import logging
 import os
 import ssl
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 from urllib.parse import quote
@@ -92,6 +92,59 @@ def targets(
     return out
 
 
+@dataclass(frozen=True)
+class Pod:
+    """A pod as the cluster view (``ohra.ext.cluster_view``) shows it."""
+
+    name: str
+    ip: str | None
+    phase: str
+    """Pending or Running."""
+    ready: bool
+    """The pod's Ready condition is True."""
+    restarts: int
+    """Summed over its containers."""
+    started: str | None
+    """The status's startTime, as Kubernetes writes it."""
+    machine: str | None
+    """The Kubernetes node it runs on."""
+    terminating: bool
+
+
+def pods(pod_list: Mapping[str, Any]) -> list[Pod]:
+    """The pods that have not finished. A terminating one is kept, since it may still be a member
+    of the cluster."""
+    out: list[Pod] = []
+    items: list[Any] = pod_list.get("items") or []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        pod: dict[str, Any] = cast(dict[str, Any], item)
+        metadata: dict[str, Any] = pod.get("metadata") or {}
+        spec: dict[str, Any] = pod.get("spec") or {}
+        status: dict[str, Any] = pod.get("status") or {}
+        name, phase = metadata.get("name"), status.get("phase")
+        if not name or phase not in ("Pending", "Running"):
+            continue
+        conditions: list[dict[str, Any]] = status.get("conditions") or []
+        containers: list[dict[str, Any]] = status.get("containerStatuses") or []
+        out.append(
+            Pod(
+                name=name,
+                ip=status.get("podIP"),
+                phase=phase,
+                ready=any(
+                    c.get("type") == "Ready" and c.get("status") == "True" for c in conditions
+                ),
+                restarts=sum(c.get("restartCount") or 0 for c in containers),
+                started=status.get("startTime"),
+                machine=spec.get("nodeName"),
+                terminating=bool(metadata.get("deletionTimestamp")),
+            )
+        )
+    return out
+
+
 class KubernetesApiServiceDiscovery(ServiceDiscovery):
     def __init__(self, settings: KubernetesApiSettings = KubernetesApiSettings()) -> None:
         self.settings = settings
@@ -104,7 +157,11 @@ class KubernetesApiServiceDiscovery(ServiceDiscovery):
             _log.warning("Error reading %s from %s: %s", name, path, e)
             return None
 
-    async def lookup(self, lookup: Lookup, resolve_timeout: float) -> Resolved:
+    async def _pod_list(
+        self, service_name: str, resolve_timeout: float, log_query: Callable[[str, str], None]
+    ) -> tuple[str, dict[str, Any]]:
+        """The namespace and the API server's list of the service's pods. ``log_query`` gets the
+        label selector and the namespace."""
         s = self.settings
         host, port = (
             os.environ.get(s.api_service_host_env_name),
@@ -127,13 +184,8 @@ class KubernetesApiServiceDiscovery(ServiceDiscovery):
                 "Unable to determine the pod namespace: set pod_namespace, KUBERNETES_NAMESPACE "
                 "or mount the namespace file"
             )
-        selector = s.pod_label_selector % lookup.service_name
-        _log.info(
-            "Querying for pods with label selector: [%s]. Namespace: [%s]. Port: [%s]",
-            selector,
-            namespace,
-            lookup.port_name,
-        )
+        selector = s.pod_label_selector % service_name
+        log_query(selector, namespace)
         context = ssl.create_default_context(cafile=s.api_ca_path)
         url = f"https://{host}:{port}/api/v1/namespaces/{quote(namespace)}/pods?labelSelector={quote(selector)}"
         try:
@@ -168,7 +220,32 @@ class KubernetesApiServiceDiscovery(ServiceDiscovery):
                 body.decode(errors="replace"),
             )
             raise KubernetesApiError(f"Non-200 from Kubernetes API server: {status}")
-        pod_list: Any = json.loads(body)
+        return namespace, json.loads(body)
+
+    async def pods(self, service_name: str, timeout: float) -> list[Pod]:
+        """Every unfinished pod of the service, joined to the cluster or not. Raises what
+        ``lookup`` does."""
+        _, pod_list = await self._pod_list(
+            service_name,
+            timeout,
+            lambda selector, namespace: _log.debug(
+                "Listing pods with label selector: [%s]. Namespace: [%s]", selector, namespace
+            ),
+        )
+        return pods(pod_list)
+
+    async def lookup(self, lookup: Lookup, resolve_timeout: float) -> Resolved:
+        s = self.settings
+        namespace, pod_list = await self._pod_list(
+            lookup.service_name,
+            resolve_timeout,
+            lambda selector, namespace: _log.info(
+                "Querying for pods with label selector: [%s]. Namespace: [%s]. Port: [%s]",
+                selector,
+                namespace,
+                lookup.port_name,
+            ),
+        )
         found = targets(
             pod_list, lookup.port_name, namespace, s.pod_domain, s.use_raw_ip, s.container_name
         )

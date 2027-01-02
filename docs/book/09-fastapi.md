@@ -407,6 +407,90 @@ Nothing is streamed, and every page agrees on where the puck is, because every p
 
 `examples/fastapi_relay_rally.py` is a game built this way: phones are the courts, a big screen is the scoreboard, and the puck is passed from phone to phone, dropping onto the next one at the moment the server named.
 
+## A live page of the cluster
+
+`ohra.ext.cluster_view` adds a page to the app that shows the nodes, or the pods on Kubernetes, and how the sharded entities of [chapter 7](07-sharding.md) are spread over them. Save this as `shop_view.py`:
+
+```python
+import os
+import secrets
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+
+from ohra import (
+    ActorContext,
+    Address,
+    Behavior,
+    Behaviors,
+    ClusterSettings,
+    ClusterSharding,
+    Entity,
+    EntityContext,
+    EntityTypeKey,
+)
+from ohra.ext.cluster_view import cluster_view
+from ohra.ext.fastapi import Actors
+
+CART = EntityTypeKey[str]("cart")
+
+
+def cart(entity: EntityContext[str]) -> Behavior[str]:
+    return Behaviors.receive_message(lambda _sku: Behaviors.same)
+
+
+@Behaviors.setup
+def guardian(ctx: ActorContext[None]) -> Behavior[None]:
+    ClusterSharding(ctx.system).init(Entity(CART, cart))  # the same on every node
+    return Behaviors.empty
+
+
+actors = Actors(
+    guardian,
+    "shop",
+    address=("127.0.0.1", int(os.environ["NODE_PORT"])),
+    cluster=ClusterSettings(seed_nodes=(Address("shop", "127.0.0.1", 2551),)),
+)
+app = FastAPI(lifespan=actors.lifespan, exception_handlers=actors.exception_handlers)
+
+
+def require_admin(given: Annotated[HTTPBasicCredentials, Depends(HTTPBasic())]) -> None:
+    if not secrets.compare_digest(given.password.encode(), b"let me in"):
+        raise HTTPException(401, "wrong password", {"WWW-Authenticate": "Basic"})
+
+
+app.include_router(cluster_view(actors, dependencies=[Depends(require_admin)]), prefix="/cluster")
+
+
+@app.post("/carts/{cart_id}/{sku}")
+async def add_item(cart_id: str, sku: str) -> None:
+    ClusterSharding(actors.system).entity_ref_for(CART, cart_id).tell(sku)
+```
+
+Start two nodes in two terminals, put something in a few carts, and open `http://localhost:8001/cluster/`:
+
+```
+$ NODE_PORT=2551 uvicorn shop_view:app --port 8001
+```
+
+```
+$ NODE_PORT=2552 uvicorn shop_view:app --port 8002
+```
+
+```
+$ for i in $(seq 1 200); do curl -X POST localhost:8001/carts/cart-$i/book; done
+```
+
+- **Each box is a node, and each dot in it is an entity.** With very many entities a dot stands for 10, 20 or more, and the page says how many.
+- **A third node takes over some of the carts.** Start one with `NODE_PORT=2553` and watch them travel. A moved entity is drawn hollow, as it has stopped and starts again when it is next used.
+- **"Where is cart" says where an id belongs,** not that it is running: ohra counts a shard's entities and does not list them.
+- **"Show shards" outlines the entities that always move together,** and lists the fullest shards, for when one node has more than its share.
+- **After a crash the counts stand still** until the cluster has removed the node, because the counts come from every node or not at all. The page says what time they are from.
+- **`dependencies` has to be given.** The page shows addresses and where entities live, so it is either behind the app's own login check or, with `[]`, open to everyone on purpose. The page and its data are all GET routes, so any dependency that works on a route works here.
+
+On Kubernetes, with `KubernetesApiServiceDiscovery` and a bootstrap in the `ManagementSettings`, the boxes carry the pods' names, and a pod that runs but has not joined the cluster has a box too. [Chapter 8's carts](08-management-and-kubernetes.md#carts-cluster-sharding-behind-a-web-app) are set up that way.
+
 ---
 
 [← Management and Kubernetes](08-management-and-kubernetes.md) · [Contents](README.md) · [numpy and shared memory →](10-numpy-and-shared-memory.md)

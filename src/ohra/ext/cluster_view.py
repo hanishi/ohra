@@ -44,6 +44,7 @@ _QUERY_TIMEOUT = 2.0
 _COUNTS_KEPT = 1.0
 _PODS_KEPT = 5.0
 _NO_PODS_KEPT = 60.0  # a missing permission is logged as a warning by each request
+_FAILED_PODS_KEPT = 5.0  # the API has answered before, so it is likely to again
 
 
 class _Shared[T]:
@@ -71,6 +72,7 @@ class _View:
         self.cluster = Cluster(system)
         self.sharding = ClusterSharding(system)
         self.pods = _Shared(self._fetch_pods)
+        self._pods_listed = False
         self._counts: dict[str, _Shared[Counts | None]] = {}
 
     def types(self) -> list[str]:
@@ -104,9 +106,11 @@ class _View:
         if not isinstance(discovery, KubernetesApiServiceDiscovery) or bootstrap is None:
             return None, _NO_PODS_KEPT
         try:
-            return await discovery.pods(bootstrap.service_name, 3.0), _PODS_KEPT
-        except (KubernetesApiError, DiscoveryTimeoutError, HttpError, ValueError):
-            return None, _NO_PODS_KEPT
+            pods = await discovery.pods(bootstrap.service_name, 3.0)
+        except (KubernetesApiError, DiscoveryTimeoutError, HttpError, OSError, ValueError):
+            return None, _FAILED_PODS_KEPT if self._pods_listed else _NO_PODS_KEPT
+        self._pods_listed = True
+        return pods, _PODS_KEPT
 
     async def pods_json(self) -> list[dict[str, object]] | None:
         """The pods with the member each one is, or None when this node's own pod is not among

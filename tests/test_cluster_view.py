@@ -300,13 +300,15 @@ async def test_pods_are_matched_to_members(monkeypatch: pytest.MonkeyPatch):
         assert Management(a).uri is None  # the view needs no management endpoint
 
 
-@pytest.mark.parametrize("case", ["refused", "no pod here"])
+@pytest.mark.parametrize("case", ["refused", "no certificate", "no pod here"])
 async def test_pods_are_left_out_when_they_cannot_be_trusted(
     case: str, monkeypatch: pytest.MonkeyPatch
 ):
     async def pods(_self: Any, service_name: str, timeout: float) -> list[Pod]:
         if case == "refused":
             raise KubernetesApiError("Forbidden")
+        if case == "no certificate":
+            raise FileNotFoundError("ca.crt")
         return [pod("out", "10.9.9.9")]
 
     monkeypatch.setattr(KubernetesApiServiceDiscovery, "pods", pods)
@@ -314,6 +316,26 @@ async def test_pods_are_left_out_when_they_cannot_be_trusted(
     async with on_kubernetes(p) as a, client(a) as http:
         await eventually(lambda: all_up(a, 1), timeout=5)
         assert (await state(http))["pods"] is None
+
+
+async def test_the_pods_come_back_soon_after_one_failed_request(monkeypatch: pytest.MonkeyPatch):
+    answers: list[Any] = [[pod("in", "127.0.0.1")], KubernetesApiError("Unable to reach"), None]
+    answers[2] = answers[0]
+
+    async def pods(_self: Any, service_name: str, timeout: float) -> list[Pod]:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(KubernetesApiServiceDiscovery, "pods", pods)
+    monkeypatch.setattr("ohra.ext.cluster_view._PODS_KEPT", 0.0)
+    monkeypatch.setattr("ohra.ext.cluster_view._FAILED_PODS_KEPT", 0.0)
+    p = free_port()
+    async with on_kubernetes(p) as a, client(a) as http:
+        await eventually(lambda: all_up(a, 1), timeout=5)
+        seen = [(await state(http))["pods"] is not None for _ in range(3)]
+        assert seen == [True, False, True]
 
 
 # --- the page ------------------------------------------------------------------------------------

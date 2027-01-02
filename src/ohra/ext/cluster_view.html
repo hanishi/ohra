@@ -125,11 +125,25 @@ function dotUnit(most) {
   for (let ten = 10; ; ten *= 10) for (const k of [1, 2, 5]) if (most / (k * ten) <= 800) return k * ten;
 }
 
-// {shard: {node, n, at}}: a shard being handed over is on no node, and keeps its last home a while
+// {shard: {node, n, missing}}: a shard being handed over is on no node, and keeps its last home for a
+// while from when it was first missing. While the counts are unknown nothing is missing.
 function homes(old, counts, now) {
   const out = {};
-  for (const [node, shards] of Object.entries(counts)) for (const [s, n] of Object.entries(shards)) out[s] = { node, n, at: now };
-  for (const s in old) if (!(s in out) && now - old[s].at < MEMORY) out[s] = old[s];
+  for (const [node, shards] of Object.entries(counts)) for (const [s, n] of Object.entries(shards)) out[s] = { node, n };
+  for (const s in old) if (!(s in out)) {
+    const missing = old[s].missing ?? now;
+    if (now - missing < MEMORY) out[s] = { ...old[s], missing };
+  }
+  return out;
+}
+
+// node -> how many entities its new shards had where they were before
+function moves(before, after) {
+  const out = new Map();
+  for (const s in after) {
+    const then = before[s], now = after[s];
+    if (then && then.node !== now.node && then.n) out.set(now.node, (out.get(now.node) ?? 0) + then.n);
+  }
   return out;
 }
 
@@ -163,13 +177,50 @@ function diff(before, after, homesBefore, homesAfter) {
     out.push({ kind: "removed", node, count });
   }
   if (after.leader && after.leader !== before.leader) out.push({ kind: "leader", node: after.leader });
-  const moved = new Map();
-  for (const s in homesAfter) {
-    const then = homesBefore[s], now = homesAfter[s];
-    if (then && then.node !== now.node && then.n) moved.set(now.node, (moved.get(now.node) ?? 0) + then.n);
-  }
-  for (const [node, count] of moved) out.push({ kind: "moved", node, count });
+  for (const [node, count] of moves(homesBefore, homesAfter)) out.push({ kind: "moved", node, count });
   return out;
+}
+
+// node -> {live, all}: its running entities, and those with the ones a move stopped. A missing shard's
+// are stopped, and still where they were.
+function tally(home, stopped) {
+  const out = new Map();
+  for (const s in home) {
+    const h = home[s], live = h.missing == null ? h.n : 0, t = out.get(h.node) ?? { live: 0, all: 0 };
+    out.set(h.node, { live: t.live + live, all: t.all + Math.max(h.n, stopped[s]?.n ?? 0) });
+  }
+  return out;
+}
+
+// Which dots there are, by key: {node, s, hollow}. One for each entity while there are few: it goes where
+// its shard goes. Above that a dot is a share of its node's entities, and the nodes that gained shards
+// take the dots that others lost.
+let serial = 0;
+function arrange(dots, home, stopped, unit, gained) {
+  const want = new Map();
+  if (unit === 1) {
+    for (const s in home) {
+      const h = home[s], live = h.missing == null ? h.n : 0, all = Math.max(h.n, stopped[s]?.n ?? 0);
+      for (let i = 0; i < all; i++) want.set(`${s}#${i}`, { node: h.node, s, hollow: i >= live });
+    }
+    return want;
+  }
+  const have = new Map(), spare = [], lacking = [];
+  for (const [k, d] of dots) { if (!have.has(d.node)) have.set(d.node, []); have.get(d.node).push(k); }
+  for (const [node, t] of tally(home, stopped)) {
+    const all = Math.ceil(t.all / unit), live = Math.ceil(t.live / unit), keys = have.get(node) ?? [];
+    have.delete(node); spare.push(...keys.slice(all));
+    for (let i = 0; i < all; i++) { const d = { node, s: null, hollow: i >= live }; if (i < keys.length) want.set(keys[i], d); else lacking.push(d); }
+  }
+  for (const keys of have.values()) spare.push(...keys);
+  for (const d of lacking) want.set((gained.has(d.node) && spare.pop()) || `d${++serial}`, d);
+  return want;
+}
+
+// a name as [start, end]: a pod is known by its end, after the last dash, and a host by all of it
+function parts(name, isPod) {
+  const at = isPod ? name.lastIndexOf("-") + 1 : 0;
+  return [name.slice(0, at), name.slice(at)];
 }
 // --- page ---
 
@@ -181,10 +232,18 @@ const sum = (shards) => Object.values(shards ?? {}).reduce((a, b) => a + b, 0);
 
 let state = null;     // the last answer
 let counts = null;    // the last counts that were known, and since when
-let countsAt = 0, home = {}, stopped = {};
+let countsAt = 0, home = {}, stopped = {}, gained = new Map();
 let type = null, groups = false, selected = null, problem = "", over = false;
 let found = null;     // {id, shard} or {id, error}: the last answer about one entity
-const log = [], names = new Map(); // names outlive their node, for the log
+const log = [], names = new Map(); // node -> parts of its name, which outlive the node, for the log
+const nameOf = (node) => (names.get(node) ?? [node]).join(""), brief = (node) => (names.get(node) ?? [node]).at(-1);
+
+// a box is only filled when what it says has changed, so that its text can be selected
+function fill(box, ...content) {
+  const next = box.cloneNode(false);
+  next.append(...content);
+  if (!box.isEqualNode(next)) box.replaceChildren(...next.childNodes);
+}
 
 // --- the cluster's state, asked for once a second ---------------------------------------------------
 
@@ -230,16 +289,17 @@ function take(answer, now) {
   const before = state, homeBefore = home;
   state = answer;
   if (type == null && answer.type != null) type = answer.type;
-  for (const m of answer.members) names.set(m.node, m.node.split("@").pop());
-  for (const p of answer.pods ?? []) if (p.node) names.set(p.node, p.name);
+  for (const m of answer.members) if (!names.has(m.node)) names.set(m.node, parts(m.node.split("@").pop(), false));
+  for (const p of answer.pods ?? []) if (p.node) names.set(p.node, parts(p.name, true));
   if (answer.counts) {
     counts = answer.counts; countsAt = now;
     home = homes(homeBefore, counts, now);
     stopped = hollow(stopped, homeBefore, home, now);
+    gained = moves(homeBefore, home);
   }
   if (!before) return;
   for (const c of diff(before, answer, homeBefore, home)) {
-    const who = short(names.get(c.node) ?? c.node);
+    const who = brief(c.node);
     if (c.kind === "moved") { // a rebalance goes shard by shard: one line for all of it
       const i = log.findIndex((x) => x.kind === "moved" && x.node === c.node && x.type === type && now - x.last < MEMORY);
       if (i >= 0) c.count += log.splice(i, 1)[0].count;
@@ -282,7 +342,7 @@ function whereText() {
   if (node) {
     const cut = state.unreachable.some((u) => u.node === node);
     const ringed = unit === 1 && counts?.[node]?.[found.shard] ? ` The ringed entities are in its shard, so they move with it.` : "";
-    return `${type} "${found.id}" belongs on ${word()} ${names.get(node) ?? node}${cut ? ", which is unreachable" : ""}.${ringed}`;
+    return `${type} "${found.id}" belongs on ${word()} ${nameOf(node)}${cut ? ", which is unreachable" : ""}.${ringed}`;
   }
   if (!now) return "The cluster can't say right now.";
   return `No ${word()} yet for ${type} "${found.id}". It gets one the first time it's used.`;
@@ -291,8 +351,6 @@ function whereText() {
 // --- drawing: elements for the pods, one canvas above them for the dots -----------------------------------
 
 const word = () => (state?.pods ? "pod" : "node");
-const cut = (name) => name.lastIndexOf("-") + 1;
-const short = (name) => name.slice(cut(name)) || name;
 const LOOK = { Up: "good", Down: "bad" };
 
 // the members, then the pods that are not one
@@ -302,13 +360,13 @@ function boxes() {
   const members = state.members.map((m) => {
     const observers = lost.get(m.node);
     return {
-      key: m.node, node: m.node, pod: byNode.get(m.node), roles: m.roles, name: names.get(m.node), observers,
+      key: m.node, node: m.node, pod: byNode.get(m.node), roles: m.roles, name: nameOf(m.node), parts: names.get(m.node), observers,
       status: observers ? "Unreachable" : m.status.replace("WeaklyUp", "Weakly up"), look: observers ? "bad" : LOOK[m.status] ?? "between",
     };
   });
   const outside = (state.pods ?? []).filter((p) => !p.node && !p.terminating).map((p) => {
     const starting = p.phase === "Pending";
-    return { key: "pod:" + p.name, pod: p, name: p.name, status: starting ? "Starting" : "Running, not joined", look: starting ? "between" : "outside" };
+    return { key: "pod:" + p.name, pod: p, name: p.name, parts: parts(p.name, true), status: starting ? "Starting" : "Running, not joined", look: starting ? "between" : "outside" };
   });
   return [...members, ...outside];
 }
@@ -328,7 +386,7 @@ function render() {
   if (!state) { if (problem) $("live").textContent = ""; return; }
   const all = boxes(), inside = state.members.length, out = all.length - inside, bad = state.unreachable.length, w = word();
   $("headline").textContent = `${all.length} ${w}${all.length === 1 ? "" : "s"}${state.pods ? `, ${out ? `${inside} in the cluster` : "all in the cluster"}` : ""}${bad ? `, ${bad} unreachable` : ""}`;
-  $("live").textContent = problem ? "" : `Live, served by ${short(names.get(state.self) ?? state.self)}`;
+  $("live").textContent = problem ? "" : `Live, served by ${brief(state.self)}`;
 
   if (!all.some((b) => b.key === selected)) selected = (all.find((b) => b.node === state.self) ?? all[0])?.key ?? null;
   const types = state.types.includes(type) || type == null ? state.types : [...state.types, type];
@@ -339,9 +397,8 @@ function render() {
   $("find-label").textContent = `Where is ${type}`;
 
   const totals = new Map(all.filter((b) => b.node).map((b) => [b.node, sum(counts?.[b.node])]));
-  const waiting = new Map(); // stopped by a move, by node
-  for (const s in stopped) waiting.set(home[s].node, (waiting.get(home[s].node) ?? 0) + stopped[s].n - home[s].n);
-  const shown = [...totals].map(([n, c]) => c + (waiting.get(n) ?? 0)), most = Math.max(0, ...shown, shown.reduce((a, b) => a + b, 0) / 5);
+  const tallies = tally(home, stopped), shown = all.map((b) => tallies.get(b.node)?.all ?? 0), most = Math.max(...shown, shown.reduce((a, b) => a + b, 0) / 5);
+  const waiting = all.some((b) => (tallies.get(b.node)?.all ?? 0) > tallies.get(b.node)?.live); // stopped by a move
   if (most / unit > 800 || (unit > 1 && most / unit < 40)) { unit = dotUnit(most); dots.clear(); }
 
   const hosts = Object.keys(counts ?? {}).map((n) => sum(counts[n])), total = hosts.reduce((a, b) => a + b, 0), ratio = total ? Math.max(...hosts) / (total / hosts.length) : 1;
@@ -360,23 +417,26 @@ function render() {
     const c = cards.get(b.key), button = c.firstChild, h = el("h3"), line = el("div", "muted"), big = el("div", "big");
     c.className = `pod ${b.look}${b.key === selected ? " selected" : ""}`;
     button.setAttribute("aria-pressed", b.key === selected);
-    h.append(el("span", "muted", b.name.slice(0, cut(b.name))), b.name.slice(cut(b.name)));
+    h.append(el("span", "muted", b.parts[0]), b.parts[1]);
     line.append(statusOf(b), b.node && b.node === state.leader ? " · leader" : "");
     if (b.look === "outside") big.append(el("small", "muted", "Kubernetes runs it, the cluster doesn't know it"));
     else if (b.node && counts) big.append(nice(totals.get(b.node)) + " ", el("small", "", (totals.get(b.node) === 1 ? "entity" : "entities") + (b.observers || !state.counts ? ", last known" : "")));
-    button.replaceChildren(h, line, big);
+    fill(button, h, line, big);
   }
   const order = all.map((b) => cards.get(b.key));
   if (order.some((c, i) => $("pods").children[i] !== c)) { const f = document.activeElement; $("pods").replaceChildren(...order); f?.focus?.(); }
 
   const key = [];
   if (counts) key.push(["", unit === 1 ? "One entity" : `${nice(unit)} entities`]);
-  if (waiting.size) key.push(["h", "Stopped by a move, starts again when next used"]);
+  if (waiting) key.push(["h", "Stopped by a move, starts again when next used"]);
   if (counts && groups) key.push(unit === 1 ? ["g", "Same shard: these always move together"] : [null, "Too many entities to outline their shards"]);
-  $("key").replaceChildren(...key.map(([k, t]) => { const s = el("span"); if (k != null) s.append(el("i", k)); s.append(t); return s; }));
+  fill($("key"), ...key.map(([k, t]) => { const s = el("span"); if (k != null) s.append(el("i", k)); s.append(t); return s; }));
   aside(all.find((b) => b.key === selected), totals);
   table(all, totals);
-  settle(waiting, totals);
+  const want = arrange(dots, home, stopped, unit, gained);
+  gained = new Map();
+  for (const k of dots.keys()) if (!want.has(k)) dots.delete(k);
+  for (const [k, w] of want) { const d = dots.get(k); if (d) Object.assign(d, w); else dots.set(k, { ...w, slot: null }); }
   place();
 }
 
@@ -386,7 +446,7 @@ function aside(b, totals) {
   if (b) {
     const dl = el("dl"), p = b.pod;
     row(dl, "Status", b.status);
-    if (b.observers) row(dl, "Reported by", b.observers.map((n) => short(names.get(n) ?? n)).join(", "));
+    if (b.observers) row(dl, "Reported by", b.observers.map((n) => brief(n)).join(", "));
     if (b.node && counts) { row(dl, "Entities", nice(totals.get(b.node))); if (groups) row(dl, "Shards", nice(Object.keys(counts[b.node] ?? {}).length)); }
     if (b.node) {
       row(dl, "Address", b.node.split("@").pop());
@@ -400,15 +460,15 @@ function aside(b, totals) {
       const m = Math.max(0, Math.floor((Date.now() - Date.parse(p.started)) / 60e3));
       if (p.started) row(dl, "Age", m >= 1440 ? `${Math.floor(m / 1440)}d ${Math.floor((m % 1440) / 60)}h` : m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`);
     }
-    $("detail").replaceChildren(el("h2", "", b.name), dl);
+    fill($("detail"), el("h2", "", b.name), dl);
   }
   $("full").hidden = !groups || !counts;
   if (groups && counts) {
     const l = el("dl"), shards = Object.entries(counts).flatMap(([n, of]) => Object.entries(of).map(([s, c]) => [s, c, n])).filter((x) => x[1]).sort((x, y) => y[1] - x[1]);
-    for (const [s, c, n] of shards.slice(0, 5)) row(l, `Shard ${s}`, `${nice(c)} on ${short(names.get(n) ?? n)}`);
-    $("full").replaceChildren(el("h2", "", "Fullest shards"), shards.length ? l : el("p", "muted", "None yet."));
+    for (const [s, c, n] of shards.slice(0, 5)) row(l, `Shard ${s}`, `${nice(c)} on ${brief(n)}`);
+    fill($("full"), el("h2", "", "Fullest shards"), shards.length ? l : el("p", "muted", "None yet."));
   }
-  $("log").replaceChildren(...(log.length ? log.map((x) => { const li = el("li"); li.append(el("span", "muted num", clock(x.at)), el("span", "", x.text)); return li; }) : [el("li", "muted none", "Nothing yet.")]));
+  fill($("log"), ...(log.length ? log.map((x) => { const li = el("li"); li.append(el("span", "muted num", clock(x.at)), el("span", "", x.text)); return li; }) : [el("li", "muted none", "Nothing yet.")]));
 }
 
 function table(all, totals) {
@@ -424,33 +484,8 @@ function table(all, totals) {
     if (pods) tr.append(el("td", "r num", b.pod?.restarts ?? "–"), el("td", "", b.pod?.machine ?? "–"));
     t.append(tr);
   }
-  $("table-view").replaceChildren(t);
+  fill($("table-view"), t);
 }
-
-// Which dots there are. One for each entity while there are few: an entity's dot goes where its shard
-// goes. Above that a dot is a share of its node's entities, and goes along when shards change node.
-function settle(waiting, totals) {
-  const want = new Map();
-  if (unit === 1) {
-    for (const [node, shards] of Object.entries(counts ?? {})) for (const [s, n] of Object.entries(shards)) {
-      const all = Math.max(n, stopped[s]?.n ?? 0);
-      for (let i = 0; i < all; i++) want.set(`${s}#${i}`, { node, s, hollow: i >= n });
-    }
-  } else {
-    const have = new Map(), spare = [], short = [];
-    for (const [k, d] of dots) have.set(d.node, [...(have.get(d.node) ?? []), k]);
-    for (const [node, n] of totals) {
-      const all = Math.ceil((n + (waiting.get(node) ?? 0)) / unit), live = Math.ceil(n / unit), keys = have.get(node) ?? [];
-      have.delete(node); spare.push(...keys.slice(all));
-      for (let i = 0; i < all; i++) if (i < keys.length) want.set(keys[i], { node, s: null, hollow: i >= live }); else short.push({ node, s: null, hollow: i >= live });
-    }
-    for (const keys of have.values()) spare.push(...keys);
-    for (const d of short) want.set((waiting.get(d.node) && spare.pop()) || `d${++serial}`, d);
-  }
-  for (const k of dots.keys()) if (!want.has(k)) dots.delete(k);
-  for (const [k, w] of want) { const d = dots.get(k); if (d) Object.assign(d, w); else dots.set(k, { ...w, slot: null }); }
-}
-let serial = 0;
 
 // Where each dot is: it keeps its slot while it stays on its node, so nothing shuffles
 function place() {
@@ -462,7 +497,7 @@ function place() {
   const cols = Math.max(1, Math.floor(w / pitch));
   for (const [node, own] of by) {
     const card = cards.get(node);
-    if (!card) { for (const d of own) d.tx = null; continue; } // counts of a node that is no longer a member
+    if (!card) { for (const d of own) d.tx = null; continue; } // it left, and its shards are not used again yet
     const a = card.lastChild.getBoundingClientRect();
     for (const d of own) if (d.was !== node) d.slot = null;
     if (groups && unit === 1) own.sort((x, y) => x.s.localeCompare(y.s, "en", { numeric: true })).forEach((d, i) => (d.slot = i));
@@ -521,7 +556,7 @@ $("map").onmousemove = (e) => {
   const d = [...dots.values()].find((d) => d.tx != null && Math.abs(d.x - x) <= pitch / 2 && Math.abs(d.y - y) <= pitch / 2);
   $("tip").hidden = !d;
   if (!d) return;
-  $("tip").textContent = `${unit === 1 ? "An entity" : `${nice(unit)} entities`} on ${short(names.get(d.node) ?? d.node)}${groups && unit === 1 ? `, in shard ${d.s}` : ""}${d.hollow ? ", not started again yet" : ""}`;
+  $("tip").textContent = `${unit === 1 ? "An entity" : `${nice(unit)} entities`} on ${brief(d.node)}${groups && unit === 1 ? `, in shard ${d.s}` : ""}${d.hollow ? ", not started again yet" : ""}`;
   $("tip").style.left = Math.max(8, Math.min(e.clientX + 14, innerWidth - 290)) + "px"; $("tip").style.top = e.clientY + 16 + "px";
 };
 $("map").onmouseleave = () => { $("tip").hidden = true; };
